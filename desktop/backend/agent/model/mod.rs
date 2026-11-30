@@ -4,10 +4,11 @@ use std::{
     collections::{BTreeMap, HashSet},
     future::Future,
     pin::Pin,
+    time::Duration,
 };
 
 use futures_util::StreamExt;
-use reqwest::Response;
+use reqwest::{Response, StatusCode};
 use serde_json::{json, Value};
 use tauri::AppHandle;
 
@@ -18,6 +19,59 @@ pub mod other;
 
 const MAX_FRAME_BYTES: usize = 1_048_576;
 const MAX_ERROR_BODY_BYTES: usize = 8_192;
+const CONNECT_RETRY_DELAYS: [Duration; 6] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(10),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectRetryPolicy {
+    None,
+    Once,
+    Unlimited,
+}
+
+impl ConnectRetryPolicy {
+    fn allows(self, retry: u32) -> bool {
+        match self {
+            Self::None => false,
+            Self::Once => retry == 1,
+            Self::Unlimited => true,
+        }
+    }
+}
+
+pub(crate) fn reconnect_delay(retry: u32) -> Duration {
+    CONNECT_RETRY_DELAYS[(retry.saturating_sub(1) as usize).min(CONNECT_RETRY_DELAYS.len() - 1)]
+}
+
+pub(crate) async fn retry_on_connect<T, E, F, Fut>(
+    policy: ConnectRetryPolicy,
+    mut attempt: F,
+    mut is_connect: impl FnMut(&E) -> bool,
+    mut on_retry: impl FnMut(u32),
+) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    let mut retries = 0u32;
+    loop {
+        match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(error) if is_connect(&error) && policy.allows(retries.saturating_add(1)) => {
+                retries = retries.saturating_add(1);
+                on_retry(retries);
+                tokio::time::sleep(reconnect_delay(retries)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToolChoice {
@@ -45,6 +99,7 @@ pub(crate) struct Request {
     pub store: bool,
     pub reasoning_effort: ReasoningEffort,
     pub context: Context,
+    pub context_input_len: usize,
 }
 
 impl Request {
@@ -57,6 +112,7 @@ impl Request {
         reasoning_effort: ReasoningEffort,
         context: Context,
     ) -> Self {
+        let context_input_len = input.len();
         Self {
             model,
             instructions,
@@ -67,6 +123,7 @@ impl Request {
             store: false,
             reasoning_effort,
             context,
+            context_input_len,
         }
     }
 }
@@ -123,6 +180,10 @@ impl Route {
     }
 
     pub(crate) fn supports_web_search(&self) -> bool {
+        self.adapter() == Adapter::Chatgpt
+    }
+
+    pub(crate) fn is_chatgpt(&self) -> bool {
         self.adapter() == Adapter::Chatgpt
     }
 }
@@ -192,6 +253,9 @@ pub(crate) async fn stream_request<F>(
     state: &AgentState,
     request: &Request,
     cancel: F,
+    retry_policy: ConnectRetryPolicy,
+    mut on_retry: impl FnMut(u32),
+    mut on_response: impl FnMut(),
     mut on_event: impl FnMut(StreamEvent) -> Result<(), String>,
 ) -> Result<Turn, Error>
 where
@@ -200,27 +264,102 @@ where
     let route = &request.model.0;
     let adapter = request.model.adapter();
     let mut cancel = Box::pin(cancel);
-    let (response, search_unavailable) = tokio::select! {
-        biased;
-        _ = cancel.as_mut() => return Err(Error::Cancelled),
-        response = async {
-            match adapter {
-                Adapter::Chatgpt => chatgpt::send(app, state, route, request).await,
-                Adapter::Other => other::send(app, state, route, request).await,
+    let mut original_request_id = None;
+    let (mut response, mut search_unavailable, mut client_request_id) = send_request(
+        app,
+        state,
+        route,
+        request,
+        adapter,
+        retry_policy,
+        &mut cancel,
+        &mut on_retry,
+        &mut on_response,
+    )
+    .await?;
+
+    if response.status() == StatusCode::BAD_REQUEST
+        && adapter == Adapter::Chatgpt
+        && chatgpt::has_search_tool(request)
+    {
+        let request_id = request_id(&response, client_request_id.as_deref());
+        let body =
+            read_error_body_with_request_ids(response, &mut cancel, request_id.as_deref(), None)
+                .await?;
+        if chatgpt::error_rejects_search(&body, request) {
+            if request.tool_choice == ToolChoice::Required && !chatgpt::has_function_tool(request) {
+                return Err(Error::Failed(
+                    "ChatGPT 路由无法提供当前必需的联网搜索工具。".into(),
+                ));
             }
-        } => response.map_err(Error::Failed)?,
-    };
+            original_request_id = request_id;
+            search_unavailable = true;
+            let fallback_response = match send_chatgpt(
+                app,
+                state,
+                route,
+                request,
+                false,
+                retry_policy,
+                &mut cancel,
+                &mut on_retry,
+                &mut on_response,
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(Error::Failed(message)) => {
+                    return Err(Error::Failed(with_request_ids(
+                        message,
+                        None,
+                        original_request_id.as_deref(),
+                    )))
+                }
+                Err(error) => return Err(error),
+            };
+            response = fallback_response.response;
+            client_request_id = Some(fallback_response.client_request_id);
+        } else {
+            let has_images = has_image_input(&request.input);
+            let images_rejected = has_images && chatgpt::error_rejects_images(&body);
+            let message = chatgpt::request_error(400, request, false);
+            return Err(Error::Request {
+                images_rejected,
+                search_unavailable: false,
+                message: with_request_ids(message, request_id.as_deref(), None),
+            });
+        }
+    }
 
     if !response.status().is_success() {
         let status = response.status().as_u16();
+        let request_id = if adapter == Adapter::Chatgpt {
+            request_id(&response, client_request_id.as_deref())
+        } else {
+            None
+        };
         let has_images = has_image_input(&request.input);
+        let body = if status != 413 && should_read_image_error_body(status, has_images) {
+            Some(
+                read_error_body_with_request_ids(
+                    response,
+                    &mut cancel,
+                    request_id.as_deref(),
+                    original_request_id
+                        .as_deref()
+                        .filter(|id| Some(*id) != request_id.as_deref()),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let images_rejected = if status == 413 && has_images {
             true
-        } else if should_read_image_error_body(status, has_images) {
-            let body = read_error_body(response, &mut cancel).await?;
+        } else if let Some(body) = body.as_deref() {
             match adapter {
-                Adapter::Chatgpt => chatgpt::error_rejects_images(&body),
-                Adapter::Other => other::error_rejects_images(&body),
+                Adapter::Chatgpt => chatgpt::error_rejects_images(body),
+                Adapter::Other => other::error_rejects_images(body),
             }
         } else {
             false
@@ -232,11 +371,127 @@ where
         return Err(Error::Request {
             images_rejected,
             search_unavailable,
-            message,
+            message: with_request_ids(
+                message,
+                request_id.as_deref().or(original_request_id.as_deref()),
+                original_request_id
+                    .as_deref()
+                    .filter(|id| Some(*id) != request_id.as_deref()),
+            ),
         });
     }
 
-    read_stream(response, adapter, request, &mut cancel, &mut on_event).await
+    let request_id = if adapter == Adapter::Chatgpt {
+        request_id(&response, client_request_id.as_deref())
+    } else {
+        None
+    };
+    match read_stream(response, adapter, request, &mut cancel, &mut on_event).await {
+        Err(Error::Failed(message)) => Err(Error::Failed(with_request_ids(
+            message,
+            request_id.as_deref(),
+            original_request_id
+                .as_deref()
+                .filter(|id| Some(*id) != request_id.as_deref()),
+        ))),
+        result => result,
+    }
+}
+
+async fn send_request<F>(
+    app: &AppHandle,
+    state: &AgentState,
+    route: &ModelRoute,
+    request: &Request,
+    adapter: Adapter,
+    retry_policy: ConnectRetryPolicy,
+    cancel: &mut Pin<Box<F>>,
+    on_retry: &mut impl FnMut(u32),
+    on_response: &mut impl FnMut(),
+) -> Result<(Response, bool, Option<String>), Error>
+where
+    F: Future<Output = ()> + Send,
+{
+    match adapter {
+        Adapter::Chatgpt => {
+            let sent = send_chatgpt(
+                app,
+                state,
+                route,
+                request,
+                true,
+                retry_policy,
+                cancel,
+                on_retry,
+                on_response,
+            )
+            .await?;
+            Ok((sent.response, false, Some(sent.client_request_id)))
+        }
+        Adapter::Other => {
+            let response = tokio::select! {
+                biased;
+                _ = cancel.as_mut() => return Err(Error::Cancelled),
+                response = other::send(app, state, route, request) => response.map_err(Error::Failed)?,
+            };
+            on_response();
+            Ok((response.0, response.1, None))
+        }
+    }
+}
+
+async fn send_chatgpt<F>(
+    app: &AppHandle,
+    state: &AgentState,
+    route: &ModelRoute,
+    request: &Request,
+    use_search: bool,
+    retry_policy: ConnectRetryPolicy,
+    cancel: &mut Pin<Box<F>>,
+    on_retry: &mut impl FnMut(u32),
+    on_response: &mut impl FnMut(),
+) -> Result<chatgpt::SentResponse, Error>
+where
+    F: Future<Output = ()> + Send,
+{
+    let response = tokio::select! {
+        biased;
+        _ = cancel.as_mut() => return Err(Error::Cancelled),
+        response = chatgpt::send(app, state, route, request, use_search, retry_policy, on_retry) => response.map_err(Error::Failed)?,
+    };
+    on_response();
+    Ok(response)
+}
+
+fn request_id(response: &Response, fallback: Option<&str>) -> Option<String> {
+    let response_id = response
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 80
+                && value.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+                })
+        })
+        .map(str::to_owned);
+    response_id.or_else(|| fallback.map(str::to_owned))
+}
+
+fn with_request_ids(
+    message: String,
+    request_id: Option<&str>,
+    fallback_request_id: Option<&str>,
+) -> String {
+    match (request_id, fallback_request_id) {
+        (Some(request_id), Some(original_request_id)) if request_id != original_request_id => {
+            format!("{message}（请求编号：{request_id}；原始请求编号：{original_request_id}）")
+        }
+        (Some(request_id), _) => format!("{message}（请求编号：{request_id}）"),
+        (None, Some(request_id)) => format!("{message}（请求编号：{request_id}）"),
+        (None, None) => message,
+    }
 }
 
 async fn read_error_body<F>(response: Response, cancel: &mut Pin<Box<F>>) -> Result<String, Error>
@@ -257,6 +512,25 @@ where
         body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
     }
     Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+async fn read_error_body_with_request_ids<F>(
+    response: Response,
+    cancel: &mut Pin<Box<F>>,
+    request_id: Option<&str>,
+    original_request_id: Option<&str>,
+) -> Result<String, Error>
+where
+    F: Future<Output = ()> + Send,
+{
+    read_error_body(response, cancel)
+        .await
+        .map_err(|error| match error {
+            Error::Failed(message) => {
+                Error::Failed(with_request_ids(message, request_id, original_request_id))
+            }
+            other => other,
+        })
 }
 
 fn should_read_image_error_body(status: u16, has_images: bool) -> bool {
@@ -289,7 +563,14 @@ where
             chunk = body.next() => chunk,
         };
         let Some(chunk) = chunk else { break };
-        buffer.extend_from_slice(&chunk.map_err(|_| Error::Failed("模型响应流中断。".into()))?);
+        let chunk = chunk.map_err(|error| {
+            Error::Failed(if error.is_timeout() {
+                "模型响应读取超时。".into()
+            } else {
+                "模型响应流中断。".into()
+            })
+        })?;
+        buffer.extend_from_slice(&chunk);
         while let Some((end, width)) = frame_end(&buffer) {
             if end > MAX_FRAME_BYTES {
                 return Err(Error::Failed("模型响应帧超过安全长度限制。".into()));
@@ -392,7 +673,7 @@ fn collect_response_output(
         turn.tool_calls.extend(chatgpt::tool_calls(&items)?);
         turn.citations.extend(chatgpt::citations(&items));
         turn.context.0.push(ResponseContext {
-            input_index: request.input.len(),
+            input_index: request.context_input_len,
             output: items,
         });
     }

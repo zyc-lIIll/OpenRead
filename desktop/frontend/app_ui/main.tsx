@@ -4,7 +4,7 @@ import { Settings, type Theme } from "./settings";
 import { Reader } from "./reader";
 import { call, errorMessage } from "./commands";
 import { signedOut, type ChatGptAccountStatus } from "./chatgpt";
-import { readDefaultModels, readDefaultReasoningEffort, saveDefaultModels, saveDefaultReasoningEffort, type DefaultModels, type ModelSource, type ReasoningEffort } from "./models";
+import { listChatModels, readDefaultModels, readDefaultReasoningEffort, refreshChatGptModels, saveDefaultModels, saveDefaultReasoningEffort, type DefaultModels, type ModelCatalogs, type ModelSource, type ReasoningEffort } from "./models";
 import "./theme.css";
 
 const MODEL_SOURCE_KEY = "openread-model-source";
@@ -20,6 +20,10 @@ function App() {
   const [accountStatusReady, setAccountStatusReady] = useState(false);
   const [defaultModels, setDefaultModels] = useState<DefaultModels>(readDefaultModels);
   const [defaultReasoningEffort, setDefaultReasoningEffort] = useState<ReasoningEffort>(readDefaultReasoningEffort);
+  const [modelCatalogs, setModelCatalogs] = useState<ModelCatalogs>({
+    api: { models: [], loading: true, error: "" },
+    chatgpt: { models: [], loading: true, error: "" },
+  });
   const [modelSourceChoice, setModelSourceChoice] = useState<ModelSource | null>(() => {
     const saved = localStorage.getItem(MODEL_SOURCE_KEY);
     return saved === "api" || saved === "chatgpt" ? saved : null;
@@ -31,6 +35,8 @@ function App() {
   const authSequence = useRef(0);
   const cancelRequested = useRef(false);
   const apiEntryChosen = useRef(false);
+  const catalogSequence = useRef<Record<ModelSource, number>>({ api: 0, chatgpt: 0 });
+  const chatGptRefreshes = useRef(new Map<string, Promise<void>>());
   const timer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
@@ -55,6 +61,107 @@ function App() {
     setModelSourceChoice(source);
   }
 
+  function applyAccountStatus(status: ChatGptAccountStatus) {
+    setAccount(status);
+    if (status.state !== "signedIn" || !status.account?.planGranted) {
+      fallBackToApi();
+      setModelCatalogs((current) => ({
+        ...current,
+        chatgpt: { ...current.chatgpt, models: [], loading: false, error: "" },
+      }));
+    }
+  }
+
+  function openSettings() {
+    setPage("settings");
+    const sequence = authSequence.current;
+    void call<ChatGptAccountStatus>("chatgpt_account_status")
+      .then((status) => {
+        if (sequence !== authSequence.current) return;
+        applyAccountStatus(status);
+      })
+      .catch(() => {});
+  }
+
+  async function loadModelCatalog(source: ModelSource) {
+    const sequence = ++catalogSequence.current[source];
+    setModelCatalogs((current) => ({
+      ...current,
+      [source]: { ...current[source], loading: current[source].models.length === 0, error: "" },
+    }));
+    try {
+      const models = await listChatModels(source);
+      if (sequence !== catalogSequence.current[source]) return;
+      setModelCatalogs((current) => ({ ...current, [source]: { models, loading: false, error: "" } }));
+    } catch (err) {
+      if (sequence !== catalogSequence.current[source]) return;
+      setModelCatalogs((current) => ({
+        ...current,
+        [source]: { ...current[source], loading: false, error: errorMessage(err) },
+      }));
+    }
+  }
+
+  function refreshChatGptCatalog(registrationId = account.account?.registrationId ?? "signedOut"): Promise<void> {
+    const key = `${registrationId}:${authSequence.current}`;
+    const pending = chatGptRefreshes.current.get(key);
+    if (pending) return pending;
+    const sequence = ++catalogSequence.current.chatgpt;
+    const authVersion = authSequence.current;
+    const request = (async () => {
+      try {
+        await refreshChatGptModels();
+        const models = await listChatModels("chatgpt");
+        if (sequence === catalogSequence.current.chatgpt) {
+          setModelCatalogs((current) => ({ ...current, chatgpt: { models, loading: false, error: "" } }));
+        }
+      } catch (err) {
+        const message = errorMessage(err);
+        try {
+          const models = await listChatModels("chatgpt");
+          if (sequence === catalogSequence.current.chatgpt) {
+            setModelCatalogs((current) => ({ ...current, chatgpt: { models, loading: false, error: message } }));
+          }
+        } catch {
+          if (sequence === catalogSequence.current.chatgpt) {
+            setModelCatalogs((current) => ({ ...current, chatgpt: { ...current.chatgpt, loading: false, error: message } }));
+          }
+        }
+        throw err;
+      } finally {
+        if (sequence === catalogSequence.current.chatgpt && authVersion === authSequence.current) {
+          try {
+            const status = await call<ChatGptAccountStatus>("chatgpt_account_status");
+            if (authVersion === authSequence.current) {
+              applyAccountStatus(status);
+            }
+          } catch {
+            // Keep the user's saved model source if local account status is unavailable.
+          }
+        }
+      }
+    })();
+    let tracked: Promise<void>;
+    tracked = request.finally(() => {
+      if (chatGptRefreshes.current.get(key) === tracked) chatGptRefreshes.current.delete(key);
+    });
+    chatGptRefreshes.current.set(key, tracked);
+    return tracked;
+  }
+
+  async function refreshApiCatalog() {
+    await loadModelCatalog("api");
+  }
+
+  async function retryModelCatalog(source: ModelSource) {
+    if (source === "api") return loadModelCatalog(source);
+    try {
+      await refreshChatGptCatalog(account.account?.registrationId);
+    } catch {
+      // The shared catalog state keeps and displays the last successful list.
+    }
+  }
+
   function fallBackToApi() {
     if (modelSourceChoice === "chatgpt") selectModelSource("api");
     else setModelSourceChoice("api");
@@ -62,21 +169,25 @@ function App() {
 
   useEffect(() => {
     const sequence = authSequence.current;
+    void loadModelCatalog("api");
     call<ChatGptAccountStatus>("chatgpt_account_status")
       .then((status) => {
         if (sequence !== authSequence.current) return;
-        setAccount(status);
+        applyAccountStatus(status);
         setAccountStatusReady(true);
         if (status.state === "signedIn" && status.account?.planGranted) {
           if (modelSourceChoice === null) selectModelSource("chatgpt");
-        } else fallBackToApi();
+        }
         if (status.state === "signedIn" && !apiEntryChosen.current) setPage("reader");
+        void loadModelCatalog("chatgpt")
+          .then(() => refreshChatGptCatalog(status.account?.registrationId))
+          .catch(() => {});
       })
       .catch((err) => {
         if (sequence === authSequence.current) {
-          fallBackToApi();
           setAccountStatusReady(true);
           setAuthError(errorMessage(err));
+          void loadModelCatalog("chatgpt");
         }
       });
   }, []);
@@ -98,7 +209,10 @@ function App() {
     try {
       const status = await call<ChatGptAccountStatus>("chatgpt_sign_in", { registrationId, requestPlanConsent });
       if (sequence !== authSequence.current) return;
-      setAccount(status);
+      applyAccountStatus(status);
+      void loadModelCatalog("chatgpt")
+        .then(() => refreshChatGptCatalog(status.account?.registrationId))
+        .catch(() => {});
       if (!cancelRequested.current && status.state === "signedIn" && status.account?.planGranted) selectModelSource("chatgpt");
       else if (cancelRequested.current) selectModelSource("api");
       else fallBackToApi();
@@ -106,18 +220,15 @@ function App() {
       if (fromWelcome && !apiEntryChosen.current && !cancelRequested.current) setPage("reader");
     } catch (err) {
       if (sequence !== authSequence.current) return;
-      selectModelSource("api");
       if (!cancelRequested.current) setAuthError(errorMessage(err));
       try {
         const status = await call<ChatGptAccountStatus>("chatgpt_account_status");
         if (sequence === authSequence.current) {
-          setAccount(status);
-          selectModelSource("api");
+          applyAccountStatus(status);
         }
       } catch {
         if (sequence === authSequence.current) {
           setAccount((status) => ({ ...status, signInPending: false }));
-          selectModelSource("api");
         }
       }
     } finally {
@@ -166,7 +277,7 @@ function App() {
     try {
       const status = await call<ChatGptAccountStatus>("chatgpt_account_status");
       if (sequence !== authSequence.current) return;
-      setAccount(status);
+      applyAccountStatus(status);
       if (status.state === "signedIn" && status.account?.planGranted) {
         selectModelSource("chatgpt");
         return;
@@ -181,7 +292,6 @@ function App() {
       }
     } catch (err) {
       if (sequence === authSequence.current) {
-        fallBackToApi();
         setAuthError(errorMessage(err));
       }
     } finally {
@@ -203,7 +313,8 @@ function App() {
     try {
       const result = await call<{ status: ChatGptAccountStatus; remoteRevoked: boolean }>("chatgpt_sign_out");
       if (sequence !== authSequence.current) return;
-      setAccount(result.status);
+      applyAccountStatus(result.status);
+      void loadModelCatalog("chatgpt");
       selectModelSource("api");
       setRemoteDisconnectNeeded(!result.remoteRevoked);
       notify(result.remoteRevoked ? "已退出 ChatGPT。" : "已退出本机账号；远程令牌吊销未确认。");
@@ -231,12 +342,14 @@ function App() {
       {authError && <p className="error welcome-error" role="alert">{authError}</p>}
       <p>可以先进入阅读台，稍后再配置 AI。</p>
     </main>}
-    {page !== "welcome" && <Reader hidden={page !== "reader"} openSettings={() => setPage("settings")}
-      modelSource={modelSource} defaultModels={defaultModels} defaultReasoningEffort={defaultReasoningEffort} theme={theme} />}
+    {page !== "welcome" && <Reader hidden={page !== "reader"} openSettings={openSettings}
+      modelSource={modelSource} defaultModels={defaultModels} defaultReasoningEffort={defaultReasoningEffort}
+      modelCatalog={modelCatalogs[modelSource]} reloadModelCatalog={retryModelCatalog} theme={theme} />}
     {page === "settings" && <Settings back={() => setPage("reader")} theme={theme} setTheme={setTheme}
       account={account} accountStatusReady={accountStatusReady} modelSource={modelSource} changeModelSource={changeModelSource}
       defaultModels={defaultModels} setDefaultModel={setDefaultModel} defaultReasoningEffort={defaultReasoningEffort}
       setDefaultReasoningEffort={setDefaultReasoningEffort}
+      modelCatalogs={modelCatalogs} refreshApiCatalog={refreshApiCatalog} refreshChatGptCatalog={refreshChatGptCatalog}
       authError={authError} authBusy={authBusy} signIn={signIn} reLogin={reLogin}
       cancelSignIn={cancelSignIn} signOut={signOut} remoteDisconnectNeeded={remoteDisconnectNeeded} />}
     {notice && <div className="toast" role="status">{notice}</div>}

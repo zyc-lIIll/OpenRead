@@ -2,25 +2,25 @@ import { useEffect, useState, type FormEvent } from "react";
 import { call, errorMessage } from "./commands";
 import { Confirm } from "./confirm";
 import type { ChatGptAccountStatus } from "./chatgpt";
-import { listChatModels, type ChatModelOption, type DefaultModels, type ModelSource, type ReasoningEffort } from "./models";
+import type { DefaultModels, ModelCatalogs, ModelSource, ReasoningEffort } from "./models";
 
 type Provider = { id: string; name: string; baseUrl: string; models: string[]; hasKey: boolean };
 type Draft = { id?: string; name: string; baseUrl: string; models: string[]; apiKey: string };
 export type Theme = "system" | "light" | "dark";
 type Section = "api" | "account" | "models" | "theme";
-type ModelChoices = Record<ModelSource, { models: ChatModelOption[]; loading: boolean; error: string }>;
 const themes = [
   ["system", "跟随系统", "随系统设置自动切换"],
   ["light", "浅色", "明亮、清晰的外观"],
   ["dark", "深色", "适合低光环境"],
 ] as const;
 
-export function Settings({ back, theme, setTheme, account, accountStatusReady, modelSource, changeModelSource, defaultModels, setDefaultModel, defaultReasoningEffort, setDefaultReasoningEffort, authError, authBusy, signIn, reLogin, cancelSignIn, signOut, remoteDisconnectNeeded }: {
+export function Settings({ back, theme, setTheme, account, accountStatusReady, modelSource, changeModelSource, defaultModels, setDefaultModel, defaultReasoningEffort, setDefaultReasoningEffort, modelCatalogs, refreshApiCatalog, refreshChatGptCatalog, authError, authBusy, signIn, reLogin, cancelSignIn, signOut, remoteDisconnectNeeded }: {
   back: () => void; theme: Theme; setTheme: (theme: Theme) => void;
   accountStatusReady: boolean;
   modelSource: ModelSource; changeModelSource: (enabled: boolean) => void;
   defaultModels: DefaultModels; setDefaultModel: (source: ModelSource, preferenceKey: string) => void;
   defaultReasoningEffort: ReasoningEffort; setDefaultReasoningEffort: (effort: ReasoningEffort) => void;
+  modelCatalogs: ModelCatalogs; refreshApiCatalog: () => Promise<void>; refreshChatGptCatalog: () => Promise<void>;
   account: ChatGptAccountStatus; authError: string; authBusy: boolean;
   signIn: (registrationId?: string, requestPlanConsent?: boolean) => void; reLogin: () => void;
   cancelSignIn: () => void; signOut: () => void;
@@ -34,34 +34,13 @@ export function Settings({ back, theme, setTheme, account, accountStatusReady, m
   const [status, setStatus] = useState("");
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [modelChoices, setModelChoices] = useState<ModelChoices>({
-    api: { models: [], loading: false, error: "" },
-    chatgpt: { models: [], loading: false, error: "" },
-  });
-  const [modelCatalogRetry, setModelCatalogRetry] = useState(0);
+  const [refreshingChatGpt, setRefreshingChatGpt] = useState(false);
 
   useEffect(() => {
     call<Provider[]>("list_providers")
       .then((rows) => { setProviders(rows); setReady(true); })
       .catch((err) => setError(errorMessage(err)));
   }, []);
-
-  useEffect(() => {
-    if (section !== "models") return;
-    let active = true;
-    setModelChoices({
-      api: { models: [], loading: true, error: "" },
-      chatgpt: { models: [], loading: true, error: "" },
-    });
-    for (const source of ["api", "chatgpt"] as const) {
-      void listChatModels(source).then((models) => {
-        if (active) setModelChoices((current) => ({ ...current, [source]: { models, loading: false, error: "" } }));
-      }).catch((err) => {
-        if (active) setModelChoices((current) => ({ ...current, [source]: { models: [], loading: false, error: errorMessage(err) } }));
-      });
-    }
-    return () => { active = false; };
-  }, [section, account.state, account.account?.planGranted, modelCatalogRetry]);
 
   function start(provider?: Provider) {
     setError("");
@@ -79,6 +58,7 @@ export function Settings({ back, theme, setTheme, account, accountStatusReady, m
       setProviders(await call<Provider[]>("save_provider", { input: { id, name, baseUrl, apiKey, models } }));
       setDraft(undefined);
       setStatus("已保存服务商。");
+      await refreshApiCatalog();
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -94,10 +74,23 @@ export function Settings({ back, theme, setTheme, account, accountStatusReady, m
       setProviders(await call<Provider[]>("delete_provider", { id: provider.id }));
       setDraft(undefined);
       setStatus("已删除服务商。");
+      await refreshApiCatalog();
     } catch (err) {
       setError(errorMessage(err));
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function refreshChatGptModels() {
+    if (refreshingChatGpt) return;
+    setRefreshingChatGpt(true);
+    try {
+      await refreshChatGptCatalog();
+    } catch {
+      // The shared catalog state displays the refresh error and keeps cached models.
+    } finally {
+      setRefreshingChatGpt(false);
     }
   }
 
@@ -162,7 +155,7 @@ export function Settings({ back, theme, setTheme, account, accountStatusReady, m
       {section === "models" && <section className="settings-panel">
         <div><h2>默认模型</h2><p className="muted">默认模型用于新聊天和 Source 初始化；聊天中仍可手动切换。</p></div>
         {(["api", "chatgpt"] as const).map((source) => {
-          const choice = modelChoices[source];
+          const choice = modelCatalogs[source];
           const selected = defaultModels[source] ?? "";
           const available = choice.models.some((model) => model.preferenceKey === selected);
           return <label className="default-model" key={source}>
@@ -173,10 +166,20 @@ export function Settings({ back, theme, setTheme, account, accountStatusReady, m
               {selected && !available && <option value={selected}>保存的模型当前不可用</option>}
               {choice.models.map((model) => <option key={model.preferenceKey} value={model.preferenceKey}>{model.label}</option>)}
             </select>
-            {choice.loading ? <small className="muted">正在读取可用模型…</small> : choice.error ? <small className="error" role="alert">{choice.error}</small> :
-              selected && !available ? <small className="muted">此模型当前不可用，运行时会暂用首个可用模型。</small> : null}
+            {choice.loading ? <small className="muted">正在读取可用模型…</small> :
+              choice.error && source === "api" ? <small className="error" role="alert">{choice.error}</small> :
+              selected && !available && choice.models.length > 0 ? <small className="muted">此模型当前不可用，运行时会暂用首个可用模型。</small> : null}
           </label>;
         })}
+        <div className="row">
+          <button disabled={refreshingChatGpt || !accountStatusReady || account.state !== "signedIn" || !account.account?.planGranted}
+            onClick={() => void refreshChatGptModels()}>
+            {refreshingChatGpt ? "正在刷新 ChatGPT 模型…" : "刷新 ChatGPT 模型"}
+          </button>
+          {modelCatalogs.chatgpt.error && <small className="error" role="alert">
+            {modelCatalogs.chatgpt.error}{modelCatalogs.chatgpt.models.length > 0 ? " · 仍可使用上次成功的目录。" : ""}
+          </small>}
+        </div>
         <label className="default-model">
           <strong>ChatGPT 默认思考强度</strong>
           <select value={defaultReasoningEffort} onChange={(event) => setDefaultReasoningEffort(event.currentTarget.value as ReasoningEffort)}>
@@ -187,7 +190,7 @@ export function Settings({ back, theme, setTheme, account, accountStatusReady, m
           </select>
           <small className="muted">应用于 ChatGPT 普通聊天和 Source 初始化；聊天框中可以单独调整。</small>
         </label>
-        {(modelChoices.api.error || modelChoices.chatgpt.error) && <button onClick={() => setModelCatalogRetry((current) => current + 1)}>重新读取模型</button>}
+        {modelCatalogs.api.error && <button onClick={() => void refreshApiCatalog()}>重新读取 API 模型</button>}
       </section>}
       {section === "account" && <section className="settings-panel">
         <div className="panel-heading"><div><h2>ChatGPT 账号</h2><p className="muted">选择聊天使用的模型来源；开关不会退出账号。</p></div></div>

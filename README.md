@@ -30,10 +30,10 @@ ACR（Annotation Co-Reading）是 OpenRead 计划提供的开放阅读档案格�
 | --- | --- |
 | 桌面工作区 | Tauri 欢迎页、设置和 Source/Explanation 双栏框架已实现。会话与 Source 工作区仅在当前运行期存在。 |
 | PDF Source | 已实现 PDF 导入、阅读、按页文字解析和页面图像。Markdown 标题、章节及图片源锚点解析已实现，Markdown 文件导入和阅读尚未实现。 |
-| Source 初始化 | 已实现 PDF 分段概览。使用页面文字和图像请求模型，概览保存在前后端内存中，供 Explanation 按需读取，不持久化。 |
-| Explanation | 已实现五类工作流、学科阅读视角、工具调用、双阶段回复、按需搜索和可点击引用。讲解文档版本及跨会话保存尚未实现。 |
+| Source 初始化 | 已实现 PDF 分段概览。使用页面文字和图像请求模型，最终概览还包括供 Explanation 参考的逻辑分段建议。概览保存在前后端内存中，不持久化。 |
+| Explanation | 已实现五类 work_type、开放 skill 按需获取、固定启动工具顺序、计划核对、双阶段输出控制、按需搜索、可点击引用和线程内摘要压缩。讲解文档版本及跨会话保存尚未实现。 |
 | Annotation | 目标包括选区或页面上下文、浮窗讨论、`comment` / `question` 便签和讨论关系。目前 Agent 与 UI 工作流尚未实现。 |
-| 模型和账号 | 已实现 ChatGPT 登录与额度授权、API 服务商配置、模型列表及两种模型路由。Windows 安装环境中的登录、授权和真实模型请求仍待验收。 |
+| 模型和账号 | 支持恢复 ChatGPT 登录和上次的账号模型列表，启动时刷新目录。API 服务商模型来自本机配置。Explanation 的 ChatGPT 连接失败时可持续重连，用户可终止回复。Windows 安装环境中的登录、授权和真实模型请求仍待验收。 |
 | ACR 与其他格式 | ACR 读写和 PDF 以外的文件导入尚未实现。TXT、EPUB、DOC/DOCX、PPT/PPTX 为产品目标。 |
 | Windows 安装包 | 之前生成过 0.1.0 x64 未签名 NSIS 本地包。该包不代表当前工作区已重新打包、安装或完成真实模型验收。 |
 
@@ -62,7 +62,7 @@ desktop/
         explanation/                  Explanation 专属工具
         markdown.rs                   按白名单加载内置 Markdown 指引
       initial/                        Source 概览初始化流水线
-      skill/                          多 Agent 共用的阅读视角
+      skill/                          多 Agent 共用的开放 skills
         explanation/                  Explanation 专属工作流指引
       explanation/                    Explanation 入口、基础提示词和独立 loop
       annotation/                     Annotation Agent 目标；未来 loop 独立放在此处
@@ -142,13 +142,13 @@ flowchart TD
 
 `initial/` 把导入的 PDF 分成有页码边界的片段，并结合页面文字与 PNG 图像更新一份 Markdown 阅读概览。它帮助用户和 Explanation 找到结构、概念关系和后续精读重点，不代替原文，也不直接生成完整讲解。
 
-ChatGPT 路由可按需联网搜索。API Key 路由没有通用搜索实现，会明确说明未执行搜索。概览只保存在阅读器和 `Workspace` 内存中，移除 Source 或退出程序时清除。Source 初始化的调用、取消、分段和失败回退见[初始化 README](desktop/backend/agent/initial/README.md)。
+ChatGPT 路由可按需联网搜索。API Key 路由没有通用搜索实现，会明确说明未执行搜索。最终概览包含整篇 Source 的建议阅读分段；Explanation 可按需选择一项或多项已初始化 Source 的概览。未初始化 Source 对模型隐藏。Source 概览只保存在阅读器和 `Workspace` 内存中，移除 Source 或退出程序时清除。Source 初始化的调用、取消、分段和失败回退见[初始化 README](desktop/backend/agent/initial/README.md)。
 
 ## Explanation
 
 Explanation 是围绕当前 Source 的主对话 Agent。它可以回答独立知识问题、讲解材料、伴读讨论或回顾。需要证据时先读概览，再按需回读 PDF 页面；引用从流式正文标记转换为可点击的 PDF 页或网页注释。
 
-当前 Explanation 每条新回复先在阶段 1 选择工作流并按需取材，随后在阶段 2 组织正式回答。它可以在一条回复内多次回到阶段 1，形成多个正式片段。未来产品目标还包括独立讲解文档、版本生成与切换。当前主对话和消息只保存在进程内存中。实现示例图、工具及阶段控制见[Explanation README](desktop/backend/agent/explanation/README.md)。
+新 thread 的首次消息依次 required 调用 `list_sources`、`get_overview`、`select_work_type`。已有 thread 的后续消息在概览后增加 required 的 `should_create_new_explanation` 建议轮；接受建议会结束当前 loop，并在新 thread 自动发送原问题和模型，拒绝后继续 work_type 选择。后续阶段一工具设为 auto；source 讲解和复盘会先建立本轮计划。阶段二完成正文后另有 required 的继续/结束控制轮；最终结束时以隐藏的 `overview_explanation` 更新当前线程唯一摘要，后续模型请求用摘要替代已概括的旧历史，ChatKit 仍保留完整显示记录。线程、work_type 和概览只在进程内存中。实现流程、上下文组装和阶段控制见[Explanation README](desktop/backend/agent/explanation/README.md)。
 
 ## Annotation
 
@@ -172,6 +172,54 @@ npm run tauri -- dev
 ```powershell
 $env:CARGO_TARGET_DIR = Join-Path $env:TEMP "openread-target"
 npm run tauri -- build
+```
+
+### 从 WSL 工作区构建本地测试包
+
+如果源码位于 WSL 文件系统，可在 Windows PowerShell 中整段运行以下命令。它会把当前源码（包括未提交改动）复制到 Windows 临时目录再构建，不使用仓库里的 `node_modules`、`frontend/dist` 或 `backend/target`。Cargo 构建缓存保留在 Windows 临时目录，后续构建可复用。若仓库位置或 WSL 发行版变化，请更新 `$src`。
+
+```powershell
+$src = "\\wsl.localhost\Ubuntu-22.04\home\zyc\projects\OpenRead"
+$build = Join-Path $env:TEMP ("OpenRead-build-" + [guid]::NewGuid().ToString("N"))
+$target = Join-Path $env:TEMP "openread-target"
+$oldCargoTargetDir = $env:CARGO_TARGET_DIR
+$oldChatKitDomainKey = $env:VITE_CHATKIT_DOMAIN_KEY
+
+New-Item -ItemType Directory -Path $build | Out-Null
+robocopy $src $build /E /COPY:DAT /R:1 /W:1 /XD "$src\.git" "$src\desktop\backend\target" "$src\desktop\frontend\node_modules" "$src\desktop\frontend\dist" /NFL /NDL /NJH /NJS /NP
+if ($LASTEXITCODE -ge 8) { throw "复制源码失败，robocopy 错误码：$LASTEXITCODE" }
+
+Push-Location (Join-Path $build "desktop\frontend")
+try {
+    npm.cmd ci --no-audit --no-fund
+    if ($LASTEXITCODE -ne 0) { throw "安装前端依赖失败" }
+
+    $env:CARGO_TARGET_DIR = $target
+    $env:VITE_CHATKIT_DOMAIN_KEY = "local-dev"
+    npm.cmd run tauri -- build
+    if ($LASTEXITCODE -ne 0) { throw "Tauri 构建失败" }
+}
+finally {
+    if ($null -eq $oldCargoTargetDir) {
+        Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+    } else {
+        $env:CARGO_TARGET_DIR = $oldCargoTargetDir
+    }
+    if ($null -eq $oldChatKitDomainKey) {
+        Remove-Item Env:VITE_CHATKIT_DOMAIN_KEY -ErrorAction SilentlyContinue
+    } else {
+        $env:VITE_CHATKIT_DOMAIN_KEY = $oldChatKitDomainKey
+    }
+    Pop-Location
+}
+
+$installer = Get-ChildItem (Join-Path $target "release\bundle\nsis") -Filter "OpenRead_*_x64-setup.exe" |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1 -ExpandProperty FullName
+
+if (-not $installer) { throw "没有找到 NSIS 安装包" }
+Write-Host "安装包：$installer"
+Remove-Item -LiteralPath $build -Recurse -Force
 ```
 
 安装包位于 `$env:CARGO_TARGET_DIR\release\bundle\nsis\`。构建目录和验收文件放在系统临时目录。未签名本地包不代表正式发布。正式 Windows 包需配置 `VITE_CHATKIT_DOMAIN_KEY` 并登记实际 Tauri origin。真实登录、额度授权和模型请求需要分别从用户入口验收。

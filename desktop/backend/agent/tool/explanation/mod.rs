@@ -1,88 +1,77 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{markdown, ToolAction, ToolCall, ToolDefinition, ToolExecution, ToolFuture};
+use crate::agent::explanation::WorkType;
+
+use super::{ToolAction, ToolCall, ToolDefinition, ToolExecution, ToolFuture};
 
 pub(crate) const OPEN_EXPLANATION_ACTION: &str = "open_explanation";
-pub(crate) const SELECT_WORKFLOW: &str = "select_workflow";
+pub(crate) const SELECT_WORK_TYPE: &str = "select_work_type";
+pub(crate) const SHOULD_CREATE_NEW_EXPLANATION: &str = "should_create_new_explanation";
 pub(crate) const ORGANIZE_OUTPUT: &str = "organize_output";
-pub(crate) const CONTINUE_OUTPUT: &str = "continue_output";
 pub(crate) const CONTINUE_COLLECTION: &str = "continue_collection";
+pub(crate) const FINISH_EXPLANATION: &str = "finish_explanation";
+pub(crate) const ORGANIZE_PLAN: &str = "organize_plan";
+pub(crate) const UPDATE_PLAN: &str = "update_plan";
+pub(crate) const OVERVIEW_EXPLANATION: &str = "overview_explanation";
 
-const GENERAL_READING_LENS: &str =
-    "使用跨学科的清晰讲解方式，优先定义概念、展示关系和提供必要例子。";
-
-pub(crate) fn select_workflow_tool() -> ToolDefinition {
+pub(crate) fn select_work_type_tool() -> ToolDefinition {
     ToolDefinition {
         schema: json!({
             "type":"function",
-            "name":SELECT_WORKFLOW,
-            "description":"每条新用户消息先调用一次：选择最适合的工作流和学科视角，并判断是否建议另开 Explanation。",
+            "name":SELECT_WORK_TYPE,
+            "description":"选择或更换当前 Explanation 的 work_type。",
             "parameters": {
                 "type":"object",
                 "properties": {
-                    "workflow":{"type":"string","enum":["source_explanation","knowledge_question","reading_discussion","review","other"]},
-                    "reading_lens":{"type":"string","enum":["general","math","formal_paper","empirical","humanities"]},
-                    "suggest_new_explanation":{"type":"boolean"}
+                    "work_type":{"type":"string","enum":["source_explanation","knowledge_question","reading_discussion","review","other"]},
                 },
-                "required":["workflow","reading_lens","suggest_new_explanation"],
+                "required":["work_type"],
                 "additionalProperties":false
             }
         }),
-        handler: select_workflow,
+        handler: select_work_type,
+    }
+}
+
+pub(crate) fn should_create_new_explanation_tool() -> ToolDefinition {
+    ToolDefinition {
+        schema: json!({
+            "type":"function",
+            "name":SHOULD_CREATE_NEW_EXPLANATION,
+            "description":"结合最新用户消息和当前 Explanation 的主话题，判断是否建议为本条消息新建 Explanation；用户明确要求另开或话题关联较小时返回 true，否则返回 false。",
+            "parameters": {
+                "type":"object",
+                "properties": {
+                    "should_create_new_explanation":{"type":"boolean"}
+                },
+                "required":["should_create_new_explanation"],
+                "additionalProperties":false
+            }
+        }),
+        handler: should_create_new_explanation,
     }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Selection {
-    workflow: String,
-    reading_lens: String,
-    suggest_new_explanation: bool,
+    work_type: WorkType,
 }
 
-fn select_instructions(workflow: &str, reading_lens: &str) -> Result<String, String> {
-    let workflow_key = match workflow {
-        "source_explanation" => "skill/explanation/source_explanation.md",
-        "knowledge_question" => "skill/explanation/knowledge_question.md",
-        "reading_discussion" => "skill/explanation/reading_discussion.md",
-        "review" => "skill/explanation/review.md",
-        "other" => "skill/explanation/other.md",
-        _ => return Err("工作流类型无效。".into()),
-    };
-    let workflow = markdown::load_markdown(workflow_key)?;
-    let lens = match reading_lens {
-        "general" => GENERAL_READING_LENS,
-        "math" => markdown::load_markdown("skill/math.md")?,
-        "formal_paper" => markdown::load_markdown("skill/formal_paper.md")?,
-        "empirical" => markdown::load_markdown("skill/empirical.md")?,
-        "humanities" => markdown::load_markdown("skill/humanities.md")?,
-        _ => return Err("学科视角无效。".into()),
-    };
-    Ok(format!("{}\n\n{}", workflow.trim(), lens.trim()))
-}
-
-fn select_workflow<'a>(
+fn select_work_type<'a>(
     _: &'a tauri::AppHandle,
     call: &'a ToolCall,
     _: &'a mut usize,
 ) -> ToolFuture<'a> {
     Box::pin(async move {
         let selection: Selection = serde_json::from_str(&call.arguments)
-            .map_err(|_| "工作流选择参数无效。".to_string())?;
-        let instructions = select_instructions(&selection.workflow, &selection.reading_lens)?;
-        let mut actions = vec![ToolAction::AppendInstructions(instructions)];
-        if selection.suggest_new_explanation {
-            actions.push(ToolAction::OfferUserAction(
-                OPEN_EXPLANATION_ACTION.to_string(),
-            ));
-        }
+            .map_err(|_| "work_type 选择参数无效。".to_string())?;
+        let actions = vec![ToolAction::SetWorkType(selection.work_type)];
         let content = serde_json::to_string(&json!({
-            "workflow": selection.workflow,
-            "reading_lens": selection.reading_lens,
-            "suggest_new_explanation": selection.suggest_new_explanation,
+            "work_type": selection.work_type,
         }))
-        .map_err(|_| "工作流选择结果无法编码。".to_string())?;
+        .map_err(|_| "work_type 选择结果无法编码。".to_string())?;
         Ok(ToolExecution {
             content,
             citations: Vec::new(),
@@ -91,11 +80,38 @@ fn select_workflow<'a>(
     })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewExplanationDecision {
+    should_create_new_explanation: bool,
+}
+
+fn should_create_new_explanation<'a>(
+    _: &'a tauri::AppHandle,
+    call: &'a ToolCall,
+    _: &'a mut usize,
+) -> ToolFuture<'a> {
+    Box::pin(async move {
+        let decision: NewExplanationDecision = serde_json::from_str(&call.arguments)
+            .map_err(|_| "是否新建 Explanation 的参数无效。".to_string())?;
+        let content = serde_json::to_string(&json!({
+            "should_create_new_explanation": decision.should_create_new_explanation,
+        }))
+        .map_err(|_| "新建 Explanation 判断结果无法编码。".to_string())?;
+        Ok(ToolExecution {
+            content,
+            citations: Vec::new(),
+            actions: Vec::new(),
+        })
+    })
+}
+
 pub(crate) fn control_tool(name: &str) -> Value {
     let description = match name {
         ORGANIZE_OUTPUT => "结束当前取材片段并开始面向用户的正式输出。",
-        CONTINUE_OUTPUT => "继续当前正式输出，并保持在正式输出阶段。",
-        _ => "结束当前正式输出片段，并继续取材准备下一段。",
+        CONTINUE_COLLECTION => "结束当前正式输出片段，并回到阶段一补充资料。",
+        FINISH_EXPLANATION => "确认本次 Explanation 已结束。",
+        _ => "未知的 Explanation 阶段控制。",
     };
     json!({
         "type":"function",
@@ -105,25 +121,133 @@ pub(crate) fn control_tool(name: &str) -> Value {
     })
 }
 
+pub(crate) fn organize_plan_tool() -> Value {
+    json!({
+        "type":"function",
+        "name":ORGANIZE_PLAN,
+        "description":"为本次 source_explanation 或 review 建立按阶段一/阶段二循环划分的讲解计划。",
+        "parameters":{
+            "type":"object",
+            "properties":{
+                "cycles":{"type":"array","minItems":1,"items":{
+                    "type":"object",
+                    "properties":{
+                        "cycle":{"type":"integer","minimum":1},
+                        "collection":{"type":"string","minLength":1},
+                        "output":{"type":"string","minLength":1}
+                    },
+                    "required":["cycle","collection","output"],
+                    "additionalProperties":false
+                }}
+            },
+            "required":["cycles"],
+            "additionalProperties":false
+        }
+    })
+}
+
+pub(crate) fn update_plan_tool() -> Value {
+    json!({
+        "type":"function",
+        "name":UPDATE_PLAN,
+        "description":"更新本次讲解计划的完成进度，并判断计划是否已完成。",
+        "parameters":{
+            "type":"object",
+            "properties":{
+                "completed_cycles":{"type":"array","items":{"type":"integer","minimum":1},"uniqueItems":true},
+                "current_cycle":{"type":["integer","null"],"minimum":1}
+            },
+            "required":["completed_cycles","current_cycle"],
+            "additionalProperties":false
+        }
+    })
+}
+
+pub(crate) fn overview_explanation_tool() -> Value {
+    json!({
+        "type":"function",
+        "name":OVERVIEW_EXPLANATION,
+        "description":"仅供 OpenRead 内部更新当前 Explanation 的概览，不要在此工具之外输出用户可见内容。",
+        "parameters":{
+            "type":"object",
+            "properties":{"markdown":{"type":"string","minLength":1,"maxLength":12000}},
+            "required":["markdown"],
+            "additionalProperties":false
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::select_instructions;
+    use serde_json::json;
+
+    use super::{
+        select_work_type_tool, should_create_new_explanation_tool, NewExplanationDecision,
+        Selection, SHOULD_CREATE_NEW_EXPLANATION,
+    };
+    use crate::agent::explanation::WorkType;
 
     #[test]
-    fn workflow_and_lens_selections_load_their_instructions() {
-        for workflow in [
-            "source_explanation",
-            "knowledge_question",
-            "reading_discussion",
-            "review",
-            "other",
-        ] {
-            for lens in ["general", "math", "formal_paper", "empirical", "humanities"] {
-                assert!(!select_instructions(workflow, lens).unwrap().is_empty());
-            }
-        }
+    fn work_type_selection_accepts_only_the_five_supported_ids() {
+        let selection: Selection = serde_json::from_value(json!({
+            "work_type":"knowledge_question"
+        }))
+        .unwrap();
+        assert_eq!(selection.work_type, WorkType::KnowledgeQuestion);
+        assert!(serde_json::from_value::<Selection>(json!({
+            "work_type":"unknown"
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<Selection>(json!({
+            "work_type":"review",
+            "path":"skill/explanation/review.md"
+        }))
+        .is_err());
+    }
 
-        assert!(select_instructions("unknown", "general").is_err());
-        assert!(select_instructions("other", "unknown").is_err());
+    #[test]
+    fn selection_tool_exposes_only_the_work_type() {
+        let schema = select_work_type_tool().schema;
+        assert_eq!(schema["name"], "select_work_type");
+        assert_eq!(
+            schema["parameters"]["properties"]["work_type"]["enum"],
+            json!([
+                "source_explanation",
+                "knowledge_question",
+                "reading_discussion",
+                "review",
+                "other"
+            ])
+        );
+        assert_eq!(schema["parameters"]["required"], json!(["work_type"]));
+        assert!(schema["parameters"]["properties"]["suggest_new_explanation"].is_null());
+    }
+
+    #[test]
+    fn new_explanation_tool_returns_a_strict_boolean_decision() {
+        let schema = should_create_new_explanation_tool().schema;
+        assert_eq!(schema["name"], SHOULD_CREATE_NEW_EXPLANATION);
+        assert_eq!(
+            schema["parameters"]["required"],
+            json!(["should_create_new_explanation"])
+        );
+        assert!(
+            serde_json::from_value::<NewExplanationDecision>(json!({
+                "should_create_new_explanation":true
+            }))
+            .unwrap()
+            .should_create_new_explanation
+        );
+        assert!(
+            !serde_json::from_value::<NewExplanationDecision>(json!({
+                "should_create_new_explanation":false
+            }))
+            .unwrap()
+            .should_create_new_explanation
+        );
+        assert!(serde_json::from_value::<NewExplanationDecision>(json!({
+            "should_create_new_explanation":"yes"
+        }))
+        .is_err());
     }
 }

@@ -1,12 +1,17 @@
 use axum::http::{header, HeaderMap, HeaderValue};
 use chrono::{Duration, Utc};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::{
-    allowed_origin, assistant_item, authorized, content_part_added_event, content_part_delta_event,
-    content_part_done_event, output_text_part, partial_assistant_item, pending_action_valid,
-    preflight_response, thread_title, user_message, user_text, PendingAction,
+    allowed_origin, assistant_item, assistant_status_effect, authorized,
+    commit_explanation_overview, content_part_added_event, content_part_delta_event,
+    content_part_done_event, has_prior_user_message, model_history, output_text_part,
+    partial_assistant_item, pending_action_valid, preflight_response, thread_title, user_message,
+    user_text, PendingAction, ThreadRecord,
 };
+use crate::agent::explanation::{ExplanationOverview, WorkType, WorkTypeState};
+use crate::agent::AssistantStatus;
+use std::sync::{Arc, Mutex};
 
 const MODEL_ID: &str = "f3d27c59-1f17-4124-860a-0e1f706294a8";
 
@@ -155,6 +160,10 @@ fn new_explanation_offer_is_bound_to_the_latest_message_and_expires() {
         id: "offer-1".into(),
         user_message_id: "message-1".into(),
         issued_at: now - Duration::minutes(9),
+        text: "Explain this".into(),
+        model_id: MODEL_ID.into(),
+        decision: tokio::sync::oneshot::channel().0,
+        handoff: tokio::sync::oneshot::channel().1,
     };
     assert!(pending_action_valid(
         &pending,
@@ -183,10 +192,161 @@ fn new_explanation_offer_is_bound_to_the_latest_message_and_expires() {
 }
 
 #[test]
+fn only_threads_with_an_earlier_user_message_run_the_new_explanation_gate() {
+    assert!(!has_prior_user_message(&[]));
+    assert!(!has_prior_user_message(&[
+        json!({"type":"assistant_message"})
+    ]));
+    assert!(has_prior_user_message(&[user_message(
+        "thread-a",
+        "Earlier question",
+        MODEL_ID
+    )]));
+}
+
+#[test]
 fn new_thread_title_comes_from_the_first_user_message() {
     assert_eq!(
         thread_title("  Explain\n this topic  "),
         "Explain this topic"
     );
     assert_eq!(thread_title(""), "新对话");
+}
+
+#[test]
+fn work_type_state_is_shared_within_a_thread_and_isolated_between_threads() {
+    let shared_work_type = Arc::new(Mutex::new(WorkTypeState::for_message("user-a".into())));
+    let next_turn_work_type = shared_work_type.clone();
+    let separate_work_type = Arc::new(Mutex::new(WorkTypeState::for_message("user-b".into())));
+    let thread = ThreadRecord {
+        id: "thread-a".into(),
+        created_at: String::new(),
+        title: None,
+        items: Vec::new(),
+        latest_user_message_id: None,
+        latest_user_text: None,
+        pending_action: None,
+        work_type: shared_work_type,
+        explanation_overview: Arc::new(Mutex::new(ExplanationOverview::default())),
+        request_lock: Arc::new(tokio::sync::Mutex::new(())),
+    };
+
+    thread
+        .work_type
+        .lock()
+        .unwrap()
+        .select_for_message("user-a", WorkType::Review);
+
+    assert_eq!(
+        next_turn_work_type.lock().unwrap().selected(),
+        Some(WorkType::Review)
+    );
+    assert_eq!(separate_work_type.lock().unwrap().selected(), None);
+
+    let mut state = thread.work_type.lock().unwrap();
+    state.begin_message("user-b".into());
+    assert!(!state.select_for_message("user-a", WorkType::Other));
+    assert_eq!(state.selected(), Some(WorkType::Review));
+    assert!(state.select_for_message("user-b", WorkType::KnowledgeQuestion));
+    assert_eq!(state.selected(), Some(WorkType::KnowledgeQuestion));
+}
+
+#[tokio::test]
+async fn same_thread_requests_wait_for_the_active_reply() {
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let first = lock.clone().lock_owned().await;
+    let second_lock = lock.clone();
+    let second = tokio::spawn(async move { second_lock.lock_owned().await });
+
+    tokio::task::yield_now().await;
+    assert!(!second.is_finished());
+
+    drop(first);
+    drop(second.await.unwrap());
+}
+
+#[test]
+fn summary_is_committed_only_for_a_saved_matching_assistant_reply() {
+    let state = Arc::new(Mutex::new(ExplanationOverview {
+        markdown: Some("prior summary".into()),
+        through_reply_id: Some("prior-reply".into()),
+    }));
+    let candidate = || ExplanationOverview {
+        markdown: Some("new summary".into()),
+        through_reply_id: Some("new-reply".into()),
+    };
+
+    commit_explanation_overview(&state, Some(candidate()), "new-reply", false);
+    assert_eq!(
+        state.lock().unwrap().markdown.as_deref(),
+        Some("prior summary")
+    );
+    commit_explanation_overview(&state, Some(candidate()), "other-reply", true);
+    assert_eq!(
+        state.lock().unwrap().markdown.as_deref(),
+        Some("prior summary")
+    );
+
+    commit_explanation_overview(&state, Some(candidate()), "new-reply", true);
+    assert_eq!(
+        state.lock().unwrap().markdown.as_deref(),
+        Some("new summary")
+    );
+}
+
+#[test]
+fn model_history_uses_the_thread_summary_and_keeps_the_unsummarized_tail() {
+    let items = vec![
+        json!({"type":"user_message","id":"user-1","content":[{"text":"old question"}]}),
+        json!({"type":"assistant_message","id":"reply-1","content":[{"text":"old answer"}]}),
+        json!({"type":"user_message","id":"user-2","content":[{"text":"new question"}]}),
+    ];
+    let overview = ExplanationOverview {
+        markdown: Some("## Prior explanation".into()),
+        through_reply_id: Some("reply-1".into()),
+    };
+
+    let history = model_history(&items, &overview);
+    assert_eq!(history.len(), 2);
+    assert!(history[0]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("## Prior explanation"));
+    assert_eq!(history[1]["role"], "user");
+    assert!(history[1]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("new question"));
+}
+
+#[test]
+fn model_history_falls_back_to_full_thread_when_summary_boundary_is_missing() {
+    let items = vec![
+        json!({"type":"user_message","id":"user-1","content":[{"text":"old question"}]}),
+        json!({"type":"assistant_message","id":"reply-1","content":[{"text":"old answer"}]}),
+    ];
+    let overview = ExplanationOverview {
+        markdown: Some("## Summary".into()),
+        through_reply_id: Some("missing-reply".into()),
+    };
+
+    let history = model_history(&items, &overview);
+    assert_eq!(history.len(), 2);
+    assert!(history[0]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("old question"));
+}
+
+#[test]
+fn assistant_status_client_effect_is_typed_and_reply_scoped() {
+    let reconnecting =
+        assistant_status_effect("message_new", AssistantStatus::Reconnecting { attempt: 4 });
+    let clear = assistant_status_effect("message_old", AssistantStatus::Clear);
+    assert_eq!(reconnecting["name"], "openread.agent.status");
+    assert_eq!(reconnecting["data"]["reply_id"], "message_new");
+    assert_eq!(reconnecting["data"]["status"], "reconnecting");
+    assert_eq!(reconnecting["data"]["attempt"], 4);
+    assert_eq!(clear["data"]["reply_id"], "message_old");
+    assert_eq!(clear["data"]["status"], "clear");
 }

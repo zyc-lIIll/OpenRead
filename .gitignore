@@ -2,4 +2,5 @@
 /desktop/frontend/dist/
 /desktop/backend/target/
 /desktop/backend/gen/
+/reference/
 .env

@@ -11,7 +11,7 @@
 | `skill/` | 根目录保存共用阅读视角，Agent 子目录保存专属 Markdown 指引 | Explanation；未来 Annotation 可添加自己的指引 |
 | `CompletionEvent` | 将临时 Activity、正式正文、引用、片段完成、用户操作、完成和错误传给 ChatKit | 当前 Explanation |
 | `citation.rs` | 缓冲跨 chunk 引用标记，检查引用目标，计算正文位置 | 当前 Explanation |
-| `chatkit.rs` | 本机 ChatKit 协议、运行期线程、事件转发、消息组装和引用注释 | 当前阅读台主对话 |
+| `chatkit.rs` | 本机 ChatKit 协议、运行期线程、Explanation 概览压缩、事件转发、消息组装和引用注释 | 当前阅读台主对话 |
 
 Source 初始化是独立流水线，有自己的进度、取消和结果接口。它共用 `model/` 和 PDF 上下文读取逻辑，但不使用对话 Agent 的显示事件。Annotation 目标将复用模型边界、对话显示事件和流式引用能力，并实现自己的 loop、请求策略及结束规则。
 
@@ -25,10 +25,10 @@ agent/
   model/                 统一请求/响应和各服务商适配器
   tool/                  共用工具注册、调度及按格式获取 Source 上下文
     markdown.rs          编译期白名单加载内置 Markdown 指引
-    explanation/         Explanation 专属工作流选择和阶段控制工具
+    explanation/         Explanation 专属 work_type 选择和阶段控制工具
     source/              共用的按格式 Agent 上下文读取器
-  skill/                 多 Agent 共用的阅读视角
-    explanation/         Explanation 专属工作流 Markdown 指引
+  skill/                 多 Agent 共用的开放 skill
+    explanation/         Explanation 专属 work_type Markdown 指引
   initial/               PDF Source 初始化和概览更新流水线
   explanation/           Explanation 入口、基础 system prompt 和独立 loop
   annotation/            Annotation Agent 目标，目前只有说明文档
@@ -36,20 +36,22 @@ agent/
 
 `tool/` 和 `skill/` 根目录只放多个 Agent 共用的实现或内容；专属项放在对应子目录。Markdown 指引由 `tool/markdown.rs` 的编译期白名单加载，不接受模型或调用方提供的文件路径。Annotation 未来应在 `annotation/` 独立实现 loop，并在 `tool/annotation/`、`skill/annotation/` 放自己的工具和长指引。
 
-各目录内 Markdown 文件的业务行为见相邻 README。运行时提示词和 skill 文件是模型指令内容，不作为架构文档维护。
+各目录内 Markdown 文件的业务行为见相邻 README。Explanation 的 `system.md`、`skill_prompt.md` 和 work_type 指引作为 instructions；`skill/` 根目录的开放 skill 只通过工具结果按需进入 messages。
 
 ## 共用显示事件
 
-双阶段显示流程和抽象图统一记录在[根 README 的 Agent 双阶段显示公约](../../../README.md#agent-双阶段显示公约)。每条对话 Agent 回复从阶段 1 开始；阶段信号、首轮工具、循环和上下文由各 Agent 实现。
+双阶段显示流程和抽象图统一记录在[根 README 的 Agent 双阶段显示公约](../../../README.md#agent-双阶段显示公约)。每条对话 Agent 回复从阶段 1 开始；阶段信号、阶段内工具集、循环和上下文由各 Agent 实现。
 
 ### 事件和数据边界
 
 | 事件或数据 | 用途 |
 | --- | --- |
 | `Activity` | 暂时呈现阶段 1 的公开过程文字、搜索进度和实际工具状态，不写入助手正文 |
+| `Status` | 在任一阶段临时显示当前模型等待状态或重连次数 |
 | `Delta` | 把阶段 2 的正式正文追加到当前助手消息 |
 | `Citation`、`SectionDone` | 完成一个正文片段并附上引用 |
-| `OfferUserAction`、`Complete`、`Error` | 请求 UI 提供用户操作，或结束/报告失败 |
+| `ExplanationOffer`、`ExplanationOfferDismissed`、`ExplanationHandoff` | Explanation 在启动轮请求或关闭 UI 决策，并在确认后结束当前 loop |
+| `Complete`、`Error` | 结束或报告失败 |
 | 工具参数、工具结果、模型 `Context` | 留在后端请求循环，不作为临时播报显示 |
 
 正式输出开始前，Agent 清理当前片段的 Activity。Agent 可以为多个片段反复切换阶段。取消或错误时清理临时播报，保留已完成正文和引用。供应商的隐藏推理及不透明续传数据不作为 Activity。
@@ -65,14 +67,14 @@ agent/
 ## 调用位置
 
 - Source 初始化从 `initial/mod.rs` 构造统一请求，使用 `model/`，通过独立接口报告进度和概览结果。
-- ChatKit 主对话在 `chatkit.rs` 调用 Explanation 入口。`explanation/agent_loop.rs` 管理 Explanation 的工具轮次、阶段和上下文；共用工具来自 `tool/`，正文引用交由 `citation.rs` 解析。
+- ChatKit 主对话在 `chatkit.rs` 调用 Explanation 入口，并在内存中维护每个 thread 的单份 Explanation 概览。同一 thread 的生成请求串行执行，等前一条助手消息保存后再构造下一条模型历史，避免并发回复移动摘要截断点。概览候选只有在对应完整助手消息保存后才提交；取消或失败会保留旧概览。模型输入用概览替代其覆盖的旧消息，并保留其后的未概括消息；界面仍使用完整线程记录。`explanation/agent_loop.rs` 管理 Explanation 的工具轮次、阶段和上下文；共用工具来自 `tool/`，正文引用交由 `citation.rs` 解析。
 - 前端 `agent_ui/chat_ui/` 接收 ChatKit 输出并呈现 Activity、正文、引用和用户确认操作。当前 Annotation 尚未接入这些组件。
 
 Explanation 专属阶段流程和实现示例见 [Explanation README](explanation/README.md)。Source 初始化的分段、图像回退与取消见 [initial README](initial/README.md)。
 
 ## 其他结构简化候选
 
-以下候选仍需结合调用点和回归范围评估。提示词拼接已并入 Explanation 入口，工作流及学科指引选择已并入 Explanation 专属工具模块。
+以下候选仍需结合调用点和回归范围评估。Explanation 入口负责拼接基础 prompt 和当前 work_type 指引；`select_work_type` handler 校验并返回 thread 状态更新。根目录开放 skill 由共用注册表工具按需加载。
 
 | 优先级 | 观察 | 建议及回归重点 |
 | --- | --- | --- |
@@ -82,7 +84,7 @@ Explanation 专属阶段流程和实现示例见 [Explanation README](explanatio
 | 低 | 两个模型适配器的 `error_rejects_images` 只是转调同一个父模块函数，通用 API 的 `request_error` 也只转发 HTTP 状态。 | 直接调用模型层共用函数。ChatGPT 的思考强度专属报错仍放在 ChatGPT 适配器。验收图片拒绝回退、非图片错误、HTTP 状态和显式思考强度提示。 |
 | 低 | `chatkit.rs` 在模型错误和流意外结束分支重复清理 Activity、完成当前正文并保存已有内容。 | 把相同的部分回复收尾放在一个 ChatKit 私有 helper 中，同时保留不同错误事件。验收取消、模型错误、断流、已完成引用和部分正文恢复。 |
 
-`explanation/agent_loop.rs` 承担完整业务状态机，包括阶段工具选择、截断续写、引用、取消和工具循环。它有独立的状态和控制职责，保留为 Explanation 专属实现文件较清晰。`explanation/mod.rs` 负责固定路由、在本模块明确拼接 `system.md` 与短工具可用性规则、注册工作流工具、启动 loop，以及将完成/取消转换为共用事件。
+`explanation/agent_loop.rs` 承担完整业务状态机，包括阶段工具选择、截断续写、引用、取消和工具循环。它有独立的状态和控制职责，保留为 Explanation 专属实现文件较清晰。`explanation/mod.rs` 负责固定路由、明确拼接 `system.md`、`skill_prompt.md`、选择提示或当前 work_type skill 与短工具规则、注册 Explanation 专属启动工具、启动 loop，以及将完成/取消转换为共用事件。
 
 `agent/citation.rs` 负责流式标记解析及正文位置计算。`tool/` 里没有第二个引用解析器；`tool/mod.rs::SourceCitation` 只是 `read_source` 返回的 PDF Source ID、Source 名称和页码数据。前者处理“引用标记在正文哪里”，后者描述“引用跳到哪一页”，暂时不应把二者当作重复实现。等 Annotation 的引用目标结构明确后，再决定是否让它直接返回共用目标类型。
 

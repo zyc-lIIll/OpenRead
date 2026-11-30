@@ -1,8 +1,6 @@
-use std::collections::HashMap;
-
 use super::{
     model::{decode_frame, frame_end, Adapter, Event},
-    ModelRoute, RouteRegistry,
+    CatalogEntry, ModelRoute, RouteRegistry,
 };
 
 #[test]
@@ -55,48 +53,147 @@ fn chatgpt_response_completes_only_on_terminal_event() {
 #[test]
 fn stale_model_catalog_cannot_replace_the_newer_source_routes() {
     let mut registry = RouteRegistry::default();
-    let slow_request = registry.begin_refresh();
-    let fast_request = registry.begin_refresh();
-    let latest = HashMap::from([(
-        "latest".to_string(),
-        ModelRoute::Chatgpt {
+    registry.load_chatgpt_cache(Some("registration-1".into()), Vec::new());
+    let slow_request = registry.begin_chatgpt_refresh();
+    let fast_request = registry.begin_chatgpt_refresh();
+    let latest = vec![CatalogEntry {
+        preference_key: "chatgpt:latest".into(),
+        label: "Latest".into(),
+        route: ModelRoute::Chatgpt {
             model_id: "account-model".to_string(),
             registration_id: "registration-1".to_string(),
         },
-    )]);
-    let stale = HashMap::from([(
-        "stale".to_string(),
-        ModelRoute::Api {
+    }];
+    let stale = vec![CatalogEntry {
+        preference_key: "chatgpt:stale".into(),
+        label: "Stale".into(),
+        route: ModelRoute::Api {
             provider_id: "provider".to_string(),
             model_id: "api-model".to_string(),
         },
-    )]);
+    }];
 
-    assert!(registry.publish(fast_request, latest));
-    assert!(!registry.publish(slow_request, stale));
+    assert!(registry.publish_chatgpt(fast_request, "registration-1", latest));
+    assert!(!registry.publish_chatgpt(slow_request, "registration-1", stale));
     assert!(
-        matches!(registry.routes.get("latest"), Some(ModelRoute::Chatgpt { model_id, registration_id }) if model_id == "account-model" && registration_id == "registration-1")
+        matches!(registry.chatgpt.routes.get(&registry.chatgpt.models[0].id), Some(ModelRoute::Chatgpt { model_id, registration_id }) if model_id == "account-model" && registration_id == "registration-1")
     );
-    assert!(!registry.routes.contains_key("stale"));
+    assert_eq!(registry.chatgpt.models[0].preference_key, "chatgpt:latest");
 }
 
 #[test]
-fn refreshing_model_catalog_invalidates_routes_from_the_previous_source() {
+fn publishing_a_chatgpt_catalog_invalidates_pending_cache_reads() {
     let mut registry = RouteRegistry::default();
-    let initial = registry.begin_refresh();
-    assert!(registry.publish(
-        initial,
-        HashMap::from([(
-            "api-route".to_string(),
-            ModelRoute::Api {
-                provider_id: "provider".into(),
-                model_id: "model".into(),
+    registry.load_chatgpt_cache(Some("registration-1".into()), Vec::new());
+    let cache_read_generation = registry.chatgpt_generation;
+    let refresh = registry.begin_chatgpt_refresh();
+
+    assert!(registry.publish_chatgpt(
+        refresh,
+        "registration-1",
+        vec![CatalogEntry {
+            preference_key: "chatgpt:new".into(),
+            label: "New model".into(),
+            route: ModelRoute::Chatgpt {
+                model_id: "new".into(),
+                registration_id: "registration-1".into(),
             },
-        )]),
+        }],
     ));
-    assert!(registry.routes.contains_key("api-route"));
 
-    registry.begin_refresh();
+    assert!(!registry.is_chatgpt_refresh_current(cache_read_generation));
+}
 
-    assert!(registry.routes.is_empty());
+#[test]
+fn refresh_snapshot_cannot_replace_a_different_registered_account() {
+    let mut registry = RouteRegistry::default();
+    registry.load_chatgpt_cache(Some("registration-a".into()), Vec::new());
+    let snapshot = registry.chatgpt_generation;
+    registry.load_chatgpt_cache(Some("registration-b".into()), Vec::new());
+
+    assert!(!registry.accepts_chatgpt_snapshot(snapshot, Some("registration-a")));
+    assert!(registry.accepts_chatgpt_snapshot(snapshot, Some("registration-b")));
+}
+
+#[test]
+fn model_catalog_refresh_preserves_other_sources_until_accepted() {
+    let mut registry = RouteRegistry::default();
+    registry.replace_api(vec![CatalogEntry {
+        preference_key: "api:provider:model".into(),
+        label: "API model".into(),
+        route: ModelRoute::Api {
+            provider_id: "provider".into(),
+            model_id: "model".into(),
+        },
+    }]);
+    let api_route = registry.api.models[0].id.clone();
+    registry.load_chatgpt_cache(
+        Some("registration-1".into()),
+        vec![CatalogEntry {
+            preference_key: "chatgpt:existing".into(),
+            label: "Existing".into(),
+            route: ModelRoute::Chatgpt {
+                model_id: "existing".into(),
+                registration_id: "registration-1".into(),
+            },
+        }],
+    );
+    let chatgpt_route = registry.chatgpt.models[0].id.clone();
+
+    let refresh = registry.begin_chatgpt_refresh();
+    assert!(registry.api.routes.contains_key(&api_route));
+
+    assert!(registry.publish_chatgpt(refresh, "registration-1", Vec::new()));
+    assert!(registry.api.routes.contains_key(&api_route));
+    assert!(!registry.chatgpt.routes.contains_key(&chatgpt_route));
+}
+
+#[test]
+fn still_present_models_keep_their_opaque_route_id() {
+    let mut registry = RouteRegistry::default();
+    registry.replace_api(vec![CatalogEntry {
+        preference_key: "api:provider:model".into(),
+        label: "Old label".into(),
+        route: ModelRoute::Api {
+            provider_id: "provider".into(),
+            model_id: "model".into(),
+        },
+    }]);
+    let id = registry.api.models[0].id.clone();
+
+    registry.replace_api(vec![CatalogEntry {
+        preference_key: "api:provider:model".into(),
+        label: "Updated label".into(),
+        route: ModelRoute::Api {
+            provider_id: "provider".into(),
+            model_id: "model".into(),
+        },
+    }]);
+
+    assert_eq!(registry.api.models[0].id, id);
+}
+
+#[test]
+fn invalid_retry_after_values_skip_a_retry_and_absence_uses_default_delay() {
+    use std::time::Duration;
+
+    assert_eq!(super::retry_delay(None), Some(Duration::from_millis(500)));
+    assert_eq!(super::retry_delay(Some("0")), Some(Duration::ZERO));
+    assert_eq!(super::retry_delay(Some("2")), Some(Duration::from_secs(2)));
+    assert_eq!(super::retry_delay(Some("3")), None);
+    assert_eq!(super::retry_delay(Some("later")), None);
+}
+
+#[test]
+fn chatgpt_catalog_parser_accepts_authoritative_empty_and_rejects_partial_visible_rows() {
+    let empty = super::parse_chatgpt_catalog(br#"{"models":[]}"#).unwrap();
+    assert!(empty.is_empty());
+    assert!(super::parse_chatgpt_catalog(br#"{"models":[{"visibility":"list"}]}"#).is_err());
+    let catalog = super::parse_chatgpt_catalog(
+        br#"{"models":[{"visibility":"hidden","slug":"ignored"},{"visibility":"list","slug":"gpt-a","display_name":"Model A"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].slug, "gpt-a");
+    assert_eq!(catalog[0].display_name, "Model A");
 }

@@ -9,7 +9,8 @@ const chatKitDomainKey = import.meta.env.VITE_CHATKIT_DOMAIN_KEY?.trim() || "loc
 
 type ChatKitActions = {
   setThreadId(threadId: string | null): Promise<void>;
-  setComposerValue(value: { text?: string }): Promise<void>;
+  setComposerValue(value: { text?: string; selectedModelId?: string }): Promise<void>;
+  sendUserMessage(value: { text: string; model: string; newThread: boolean }): Promise<void>;
   sendCustomAction(action: { type: string; payload?: Record<string, unknown> }): Promise<void>;
 };
 
@@ -74,8 +75,19 @@ function ChatKitSession({ connection, models, defaultPreferenceKey, modelSource,
   onCitationClick: (entity: Entity) => void;
 }) {
   const [activity, setActivity] = useState<{ replyId: string; segmentId: number; text: string; status: string } | null>(null);
-  const [offer, setOffer] = useState<{ replyId: string; offerId: string } | null>(null);
+  const [assistantStatus, setAssistantStatus] = useState<{ replyId: string; status: "thinking" | "reconnecting"; attempt?: number } | null>(null);
+  const [offer, setOffer] = useState<{
+    replyId: string;
+    offerId: string;
+    text: string;
+    model: string;
+  } | null>(null);
+  const [failedForward, setFailedForward] = useState<{ text: string; model: string } | null>(null);
+  const [resolvingOfferId, setResolvingOfferId] = useState<string | null>(null);
+  const [retryingForward, setRetryingForward] = useState(false);
   const controlRef = useRef<ChatKitActions | null>(null);
+  const resolvingOfferRef = useRef<string | null>(null);
+  const retryingForwardRef = useRef(false);
   const reasoningEffortRef = useRef(reasoningEffort);
   reasoningEffortRef.current = reasoningEffort;
   const fetchWithToken = useCallback<typeof fetch>((input, init = {}) => {
@@ -90,6 +102,18 @@ function ChatKitSession({ connection, models, defaultPreferenceKey, modelSource,
     ? window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"
     : theme;
   const onEffect = useCallback(({ name, data }: { name: string; data?: Record<string, unknown> }) => {
+    if (name === "openread.agent.status") {
+      const replyId = typeof data?.reply_id === "string" ? data.reply_id : "";
+      const status = data?.status;
+      if (!replyId) return;
+      if (status === "clear") {
+        setAssistantStatus((current) => current?.replyId === replyId ? null : current);
+      } else if (status === "thinking" || status === "reconnecting") {
+        const attempt = typeof data?.attempt === "number" ? data.attempt : undefined;
+        setAssistantStatus({ replyId, status, attempt });
+      }
+      return;
+    }
     if (name === "openread.agent.activity") {
       const replyId = typeof data?.reply_id === "string" ? data.reply_id : "";
       const segmentId = typeof data?.segment_id === "number" ? data.segment_id : 0;
@@ -119,30 +143,71 @@ function ChatKitSession({ connection, models, defaultPreferenceKey, modelSource,
     if (name === "openread.explanation.offer") {
       const replyId = typeof data?.reply_id === "string" ? data.reply_id : "";
       const offerId = typeof data?.offer_id === "string" ? data.offer_id : "";
-      if (replyId && offerId) setOffer({ replyId, offerId });
+      const text = typeof data?.text === "string" ? data.text : "";
+      const model = typeof data?.model === "string" ? data.model : "";
+      if (replyId && offerId && text && model) {
+        setOffer({ replyId, offerId, text, model });
+        setFailedForward(null);
+      }
       return;
     }
     if (name === "openread.explanation.draft") {
       const text = typeof data?.text === "string" ? data.text : "";
+      const model = typeof data?.model === "string" ? data.model : "";
+      if (!text || !model) return;
       void (async () => {
-        await controlRef.current?.setThreadId(null);
-        await controlRef.current?.setComposerValue({ text });
-        setActivity(null);
-        setOffer(null);
+        try {
+          await controlRef.current?.setThreadId(null);
+          await controlRef.current?.sendUserMessage({ text, model, newThread: true });
+          setActivity(null);
+          setAssistantStatus(null);
+          setOffer(null);
+        } catch {
+          try {
+            await controlRef.current?.setComposerValue({ text, selectedModelId: model });
+          } catch {}
+          setOffer(null);
+          setFailedForward({ text, model });
+        }
       })();
       return;
     }
-    if (name === "openread.explanation.dismissed") setOffer(null);
+    if (name === "openread.explanation.dismissed") {
+      const replyId = typeof data?.reply_id === "string" ? data.reply_id : "";
+      setOffer((current) => !replyId || current?.replyId === replyId ? null : current);
+      resolvingOfferRef.current = null;
+      setResolvingOfferId(null);
+    }
   }, []);
   const onResponseStart = useCallback(() => {
     setActivity(null);
+    setAssistantStatus(null);
     setOffer(null);
+    resolvingOfferRef.current = null;
+    setResolvingOfferId(null);
+    setFailedForward(null);
   }, []);
-  const onResponseEnd = useCallback(() => setActivity(null), []);
-  const onError = useCallback(() => setActivity(null), []);
+  const onResponseEnd = useCallback(() => {
+    setActivity(null);
+    setAssistantStatus(null);
+    setOffer(null);
+    resolvingOfferRef.current = null;
+    setResolvingOfferId(null);
+  }, []);
+  const onError = useCallback(() => {
+    setActivity(null);
+    setAssistantStatus(null);
+    setOffer(null);
+    resolvingOfferRef.current = null;
+    setResolvingOfferId(null);
+  }, []);
   const onThreadChange = useCallback(() => {
     setActivity(null);
+    setAssistantStatus(null);
     setOffer(null);
+    resolvingOfferRef.current = null;
+    setResolvingOfferId(null);
+    setFailedForward(null);
   }, []);
   const options = useMemo<UseChatKitOptions>(() => ({
     api: { url: connection.url, domainKey: chatKitDomainKey, fetch: fetchWithToken },
@@ -171,10 +236,13 @@ function ChatKitSession({ connection, models, defaultPreferenceKey, modelSource,
     onThreadChange,
     onEffect,
   }), [connection.url, defaultPreferenceKey, fetchWithToken, models, onCitationClick, onEffect, onError, onResponseEnd, onResponseStart, onThreadChange, scheme]);
-  const { control, setThreadId, setComposerValue, sendCustomAction } = useChatKit(options);
-  controlRef.current = { setThreadId, setComposerValue, sendCustomAction };
+  const { control, setThreadId, setComposerValue, sendUserMessage, sendCustomAction } = useChatKit(options);
+  controlRef.current = { setThreadId, setComposerValue, sendUserMessage, sendCustomAction };
   const resolveOffer = async (accepted: boolean) => {
     if (!offer) return;
+    if (resolvingOfferRef.current === offer.offerId) return;
+    resolvingOfferRef.current = offer.offerId;
+    setResolvingOfferId(offer.offerId);
     try {
       await sendCustomAction({
         type: "open_explanation",
@@ -182,20 +250,59 @@ function ChatKitSession({ connection, models, defaultPreferenceKey, modelSource,
       });
       if (!accepted) setOffer(null);
     } catch {
-      setOffer(null);
+      if (accepted) {
+        setOffer(null);
+        setFailedForward({ text: offer.text, model: offer.model });
+      }
+    } finally {
+      if (resolvingOfferRef.current === offer.offerId) {
+        resolvingOfferRef.current = null;
+        setResolvingOfferId(null);
+      }
+    }
+  };
+  const retryForward = async () => {
+    if (!failedForward || retryingForwardRef.current) return;
+    retryingForwardRef.current = true;
+    setRetryingForward(true);
+    const draft = failedForward;
+    try {
+      await setThreadId(null);
+      await sendUserMessage({ text: draft.text, model: draft.model, newThread: true });
+      setFailedForward(null);
+    } catch {
+      try {
+        await setComposerValue({ text: draft.text, selectedModelId: draft.model });
+      } catch {}
+      setFailedForward(draft);
+    } finally {
+      retryingForwardRef.current = false;
+      setRetryingForward(false);
     }
   };
 
   return <div className="chatkit-session">
     <ChatKit control={control} className="chatkit-widget" aria-label="Explanation 对话" />
+    {failedForward && <div className="chatkit-banner" role="alert">
+      新建对话未能自动完成。原问题已保留，
+      <button disabled={retryingForward} onClick={() => void retryForward()}>
+        {retryingForward ? "正在重试…" : "重试新建并发送"}
+      </button>
+    </div>}
     {offer && <div className="chatkit-banner" role="group" aria-label="新建 Explanation 对话">
       <span>要把这条问题放到新的 Explanation 对话吗？</span>
-      <button onClick={() => void resolveOffer(true)}>新开对话</button>
-      <button onClick={() => void resolveOffer(false)}>暂不</button>
+      <button disabled={resolvingOfferId === offer.offerId} onClick={() => void resolveOffer(true)}>
+        {resolvingOfferId === offer.offerId ? "正在处理…" : "新开对话"}
+      </button>
+      <button disabled={resolvingOfferId === offer.offerId} onClick={() => void resolveOffer(false)}>暂不</button>
     </div>}
-    {!offer && activity && <div className="chatkit-activity" role="status" aria-live="polite">
-      <span>{activity.status}</span>
-      {activity.text && <p>{activity.text}</p>}
+    {!offer && (assistantStatus || activity) && <div className="chatkit-activity" role="status" aria-live="polite">
+      <span>{assistantStatus
+        ? assistantStatus.status === "thinking"
+          ? "正在进行思考..."
+          : `正在尝试重新连接... 第 ${assistantStatus.attempt ?? 1} 次`
+        : activity?.status}</span>
+      {!assistantStatus && activity?.text && <p>{activity.text}</p>}
     </div>}
   </div>;
 }

@@ -1,6 +1,6 @@
 # Source 初始化 Agent
 
-`initial/` 将已导入的 PDF 逐段提供给模型，持续更新一份 Markdown 阅读概览。概览提炼文章结构、章节作用、概念关系、页码和精读关注点，帮助后续阅读和 Explanation 定位原文。它不等同于 Explanation，也不替代原文。
+`initial/` 将已导入的 PDF 逐段提供给模型，持续更新一份 Markdown 阅读概览。概览提炼文章结构、章节作用、概念关系、页码和精读关注点，帮助后续阅读和 Explanation 定位原文；最终概览还给出适合后续按逻辑分批阅读 Source 的建议范围。它不等同于 Explanation，也不替代原文。
 
 ## 调用接口与数据流
 
@@ -12,7 +12,7 @@ PDF 页码与页面图像由 `agent/tool/source/pdf.rs` 和 `source/PDF/` 桥接
 
 ## 分段与模型请求
 
-每段最多 12,000 个 Unicode 字符和 8 张页面图像。单张 PNG 最长边不超过 2,048 px、大小不超过 4 MiB。页边界模型可建议下一段连续页码，后端会校验起点和范围，缺失或无效时回到本机默认切分。模型每轮结合上一版概览与新材料返回完整概览，正文最多 6,000 字符；超限后额外尝试压缩一次，仍超限则报错。
+每段最多 12,000 个 Unicode 字符和 8 张页面图像。单张 PNG 最长边不超过 2,048 px、大小不超过 4 MiB。页边界模型可建议下一段连续页码，后端会校验起点和范围，缺失或无效时回到本机默认切分。模型每轮结合上一版概览与新材料返回完整概览，最终概览会建议逻辑分段及对应的页码或章节范围；这些范围供 Explanation 参考，不强制其读取顺序。正文最多 6,000 字符；超限后额外尝试压缩一次，仍超限则报错。
 
 自动思考强度省略 Responses API 字段；低、中、高只用于 ChatGPT 路由。ChatGPT 可按需调用内建搜索，搜索来源单独返回。通用 API 路由没有搜索功能，会说明未检索外部资料。
 
@@ -22,4 +22,4 @@ PDF 页码与页面图像由 `agent/tool/source/pdf.rs` 和 `source/PDF/` 桥接
 
 ## 子模块与状态
 
-`initial/` 当前只有 `mod.rs`，其中包含初始化 Tauri 命令、任务协调、提示词、分段请求、压缩、回退、取消和进度处理。Source 通用工具及 PDF 上下文分段器分别位于父级 `agent/tool/` 与 `agent/tool/source/`。该流水线已实现，Markdown 概览由前端安全渲染，跨会话保存与 ACR 集成尚未实现。
+`initial/` 包含初始化 Tauri 命令、任务协调、请求流程、压缩、回退、取消和进度处理；`overview_partition_prompt.md` 保存最终概览的长指引。程序在 `completion_instructions` 中明确拼接该指引。Source 通用工具及 PDF 上下文分段器分别位于父级 `agent/tool/` 与 `agent/tool/source/`。该流水线已实现，Markdown 概览由前端安全渲染，跨会话保存与 ACR 集成尚未实现。

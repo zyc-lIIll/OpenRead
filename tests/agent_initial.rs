@@ -6,7 +6,7 @@ use super::{
     request_fallback, segment_input, unreadable_final_input, Citation, CompletionContext,
     COMPRESSION_INSTRUCTIONS, FINAL_OVERVIEW_INSTRUCTIONS, FINAL_SEARCH_INSTRUCTIONS,
     INITIAL_INSTRUCTIONS, NO_PAGE_RANGE_INSTRUCTIONS, OVERVIEW_CHAR_LIMIT, PAGE_RANGE_INSTRUCTIONS,
-    RESPONSE_CHAR_LIMIT, UNREADABLE_FINAL_INSTRUCTIONS,
+    RESPONSE_CHAR_LIMIT, SOURCE_PARTITION_INSTRUCTIONS, UNREADABLE_FINAL_INSTRUCTIONS,
 };
 
 #[test]
@@ -66,16 +66,19 @@ fn search_intent_only_changes_the_shared_instructions() {
     assert!(middle.contains(PAGE_RANGE_INSTRUCTIONS));
     assert!(!middle.contains(FINAL_SEARCH_INSTRUCTIONS));
     assert!(final_segment.contains(FINAL_OVERVIEW_INSTRUCTIONS));
+    assert!(final_segment.contains(SOURCE_PARTITION_INSTRUCTIONS));
     assert!(final_segment.ends_with(FINAL_SEARCH_INSTRUCTIONS));
     assert!(no_search.contains(FINAL_OVERVIEW_INSTRUCTIONS));
     assert!(!no_search.contains(FINAL_SEARCH_INSTRUCTIONS));
     assert!(no_search.contains("当前请求没有联网搜索工具"));
     assert!(compression.contains(COMPRESSION_INSTRUCTIONS));
+    assert!(compression.contains("建议分段阅读"));
     assert!(!compression.contains("每轮会收到"));
     assert!(!compression.contains(FINAL_OVERVIEW_INSTRUCTIONS));
     assert!(!compression.contains(FINAL_SEARCH_INSTRUCTIONS));
     assert!(compression.contains("当前请求没有联网搜索工具"));
     assert!(unreadable_final.contains(UNREADABLE_FINAL_INSTRUCTIONS));
+    assert!(unreadable_final.contains(SOURCE_PARTITION_INSTRUCTIONS));
     assert!(unreadable_final.ends_with(FINAL_SEARCH_INSTRUCTIONS));
 }
 

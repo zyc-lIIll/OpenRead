@@ -53,9 +53,12 @@ fn overview_is_scoped_to_workspace_and_removed_with_source() {
     let source = workspace.import(&pdf).unwrap();
     let id = Uuid::parse_str(&source.id).unwrap();
     assert_eq!(workspace.overview(id).unwrap(), None);
+    assert!(workspace.list_sources().unwrap().is_empty());
     workspace.set_overview(id, "# Paper".into()).unwrap();
     assert_eq!(workspace.overview(id).unwrap().as_deref(), Some("# Paper"));
-    assert!(workspace.list_sources().unwrap()[0].has_overview);
+    let listed = workspace.list_sources().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, source.id);
     workspace.remove(id).unwrap();
     assert!(workspace.overview(id).is_err());
     assert!(workspace.list_sources().unwrap().is_empty());

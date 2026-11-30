@@ -29,7 +29,6 @@ pub struct Workspace {
 pub struct SourceSummary {
     pub id: String,
     pub name: String,
-    pub has_overview: bool,
 }
 
 impl Workspace {
@@ -106,10 +105,10 @@ impl Workspace {
         let overviews = self.overviews.lock().map_err(|_| "无法访问导入工作区。")?;
         Ok(sources
             .iter()
+            .filter(|(id, _)| overviews.contains_key(id))
             .map(|(id, name)| SourceSummary {
                 id: id.to_string(),
                 name: name.clone(),
-                has_overview: overviews.contains_key(id),
             })
             .collect())
     }

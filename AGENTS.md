@@ -15,7 +15,7 @@
 - 每个模块 README 说明本目录的目的、统一/对外接口及边界、文件和子目录职责、当前使用者、实现状态与限制。按“本目录做什么、如何被调用、哪些子目录各自负责什么”组织；模块细节放在模块文档，根 README 保持总览。
 - 长 prompt 写在 Markdown 文档中；在实际调用它的程序里明确写出拼接了哪些文档。短的固定 prompt 直接留在调用程序中，按重要程度使用常量或行间字符串，不另建只负责拼接的小模块。
 - 同一公约按项目总览和模块细节分层说明。根 README 放模型请求/响应总览流程图和抽象 Agent 双阶段显示流程图；`desktop/backend/agent/model/README.md` 是模型请求字段、协议映射、事件及模型流程图的详细规范；`desktop/backend/agent/README.md` 放共享组件、组件使用位置和共用显示事件；`desktop/backend/agent/explanation/README.md` 放 Explanation 的实际流程图及专属控制规则。其他文档链接到对应详细规范，不复制整段细节或相同流程图。
-- 抽象公约与具体 Agent 实现分开描述。Explanation 图是 Explanation 实现示例，不代表共用显示公约只适用于 Explanation；`select_workflow`、`organize_output`、`continue_output`、`continue_collection` 等具体名称和行为仍标为 Explanation 专属。注明某项公约适用于谁，并另列当前实际使用者或未来使用者。
+- 抽象公约与具体 Agent 实现分开描述。Explanation 图是 Explanation 实现示例，不代表共用显示公约只适用于 Explanation；`select_work_type`、`organize_output`、`continue_collection`、`finish_explanation`、`organize_plan`、`update_plan`、`overview_explanation` 等具体名称和行为仍标为 Explanation 专属。注明某项公约适用于谁，并另列当前实际使用者或未来使用者。
 - 描述共用接口时先说明稳定契约和职责边界，再清楚列出“谁调用了什么、目前在哪里使用”。不要把抽象流程、具体实现、使用位置和实现状态混写在同一段里。
 - 提出结构合并建议前先查调用点和实现。优先检查只有单一调用方的转发包装、纯中转文件、重复参数转换或重复职责；给出实际证据、候选合并位置和需保留的校验/错误行为。不要仅因文件较小就建议删除有完整状态或领域职责的模块。建议必须标注为未实施；文档任务不顺带修改实现代码。
 - 文档应描述实际接口和代码行为，不以提示词内容代替接口说明。实现、状态或边界变化时，更新其权威模块 README，并同步修正根 README 的总览和导航；避免无关文档重复维护同一细节。
@@ -46,7 +46,7 @@ Source 的职责分布在后端导入解析、前端阅读呈现、Agent 上下�
 
 - `desktop/backend/agent/model/README.md` 定义统一请求与响应。Source 初始化和对话 Agent 构造 OpenRead 请求，模型层按不透明路由 ID 选择适配器、解析响应流；Agent 管理业务循环并执行本机函数。
 - `desktop/backend/agent/README.md` 定义对话 Agent 共用显示事件。新回复从阶段 1 开始，取材期间通过 `Activity` 临时显示可见过程文字和实际工具状态；阶段 2 清理当前片段播报，并以 `Delta` 流式写入同一条助手消息。阶段 2 可以正常结束、续写当前片段，或完成当前片段后回阶段 1 取材。
-- 各 Agent 自己负责循环、工具白名单、上下文策略、首轮规则、阶段控制、取消和错误处理。Explanation 的 `select_workflow`、`organize_output`、`continue_output` 与 `continue_collection` 都是 Explanation 专用行为。Annotation 遵循共用显示约定，但有自己的循环和业务规则。
+- 各 Agent 自己负责循环、工具白名单、上下文策略、阶段控制、取消和错误处理。Explanation 的 `select_work_type`、`organize_output`、`continue_collection`、`finish_explanation`、`organize_plan`、`update_plan` 与 `overview_explanation` 都是 Explanation 专用行为；work_type 和单份 Explanation 概览保存在当前 ChatKit thread 中。Annotation 遵循共用显示约定，但有自己的循环和业务规则。
 - `agent/tool/` 和 `agent/skill/` 根目录只放共用实现或内容；专属项放在对应 Agent 子目录。新建 Annotation 时，在 `agent/annotation/` 独立实现 loop，在 `agent/tool/annotation/` 与 `agent/skill/annotation/` 放专属工具和长指引。
 - 各对话 Agent 按 `model/README.md` 构造统一模型请求并消费归一化响应，按 `agent/README.md` 使用共用双阶段显示事件；每个 Agent 自己决定工具、阶段及回复何时结束。
 - `CompletionEvent` 是对话 Agent 共用的显示接口。`Activity` 用于临时播报；正文、引用、片段完成、用户操作、完成和错误使用各自事件。ChatKit/UI 决定如何呈现。
@@ -82,6 +82,6 @@ Source 的职责分布在后端导入解析、前端阅读呈现、Agent 上下�
 ## 当前实现基线
 
 - 已实现 Windows/Tauri 应用框架、欢迎页与设置、PDF 导入阅读和按页解析、Markdown 标题/章节/图片锚点解析、概览 KaTeX 渲染、ChatKit、本机授权及 API 服务商配置。
-- 已实现 PDF Source 初始化和 Explanation 五类工作流。Explanation 有自己的双阶段 Agent loop、注册工具、ChatGPT 路由搜索和 PDF 页引用。对话 Agent 共用显示事件和引用解析。
+- 已实现 PDF Source 初始化和 Explanation 五类 work_type。Explanation 有自己的双阶段 Agent loop、每条消息的 required 启动轮次、source/review 计划核对、隐藏的 thread 概览压缩、开放 skill 工具、ChatGPT 路由搜索和 PDF 页引用。未初始化 Source 对模型隐藏。对话 Agent 共用显示事件和引用解析。
 - 当前只有 PDF 可导入阅读。Markdown 文件阅读、其他文件格式、Annotation Agent/UI、Explanation 文档版本、会话持久化、ACR 读写和本地 OCR 尚未实现。
 - API Key 路由目前没有通用搜索实现。真实账号授权、模型请求和 Windows 安装包的当前验收状态以根 README 中的状态表和对应模块 README 为准。

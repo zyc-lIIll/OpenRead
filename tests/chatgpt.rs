@@ -37,6 +37,7 @@ fn registration(scopes: &[&str]) -> Registration {
             expires_at: now() + 3600,
             scopes: scopes.iter().map(|s| (*s).into()).collect(),
         }),
+        catalog: Vec::new(),
     }
 }
 
@@ -152,10 +153,35 @@ fn expired_identity_token_is_not_reported_as_a_signed_in_plan_session() {
     data.active_id = Some("saved-id".into());
     let mut row = registration(&["chatgpt.tokens.use.direct"]);
     row.credentials.as_mut().unwrap().expires_at = now().saturating_sub(1);
+    row.credentials.as_mut().unwrap().refresh_token = None;
     data.registrations.push(row);
     let status = status_from_data(&data, false);
     assert_eq!(status.state, AccountState::ReauthRequired);
     assert!(!status.account.unwrap().plan_granted);
+}
+
+#[test]
+fn expired_but_refreshable_credentials_remain_signed_in_and_keep_plan_scope() {
+    let mut data = StoreData::default();
+    data.active_id = Some("saved-id".into());
+    let mut row = registration(&["chatgpt.tokens.use.direct"]);
+    row.credentials.as_mut().unwrap().expires_at = now().saturating_sub(1);
+    data.registrations.push(row);
+
+    let status = status_from_data(&data, false);
+
+    assert_eq!(status.state, AccountState::SignedIn);
+    assert!(status.account.unwrap().plan_granted);
+}
+
+#[test]
+fn old_dpapi_store_rows_without_a_catalog_remain_readable() {
+    let mut old_row = serde_json::to_value(registration(&["openid"])).unwrap();
+    old_row.as_object_mut().unwrap().remove("catalog");
+
+    let restored: Registration = serde_json::from_value(old_row).unwrap();
+
+    assert!(restored.catalog.is_empty());
 }
 
 #[test]
@@ -175,6 +201,21 @@ fn refresh_errors_separate_terminal_credentials_from_retryable_failures() {
     let previous = row.credentials.clone();
     assert!(!clear_on_terminal_refresh_error(
         &mut row,
+        503,
+        Some("invalid_grant")
+    ));
+    assert!(!clear_on_terminal_refresh_error(
+        &mut row,
+        429,
+        Some("invalid_grant")
+    ));
+    assert_eq!(
+        row.credentials.as_ref().unwrap().refresh_token,
+        previous.as_ref().unwrap().refresh_token
+    );
+    assert!(!clear_on_terminal_refresh_error(
+        &mut row,
+        503,
         Some("server_error")
     ));
     assert_eq!(
@@ -183,6 +224,7 @@ fn refresh_errors_separate_terminal_credentials_from_retryable_failures() {
     );
     assert!(clear_on_terminal_refresh_error(
         &mut row,
+        400,
         Some("invalid_grant")
     ));
     assert!(row.credentials.is_none());
@@ -232,4 +274,42 @@ fn dpapi_protects_and_restores_fake_test_bytes() {
     let protected = protect(original).unwrap();
     assert_ne!(protected, original);
     assert_eq!(unprotect(&protected).unwrap(), original);
+}
+
+#[cfg(windows)]
+#[test]
+fn dpapi_catalog_cache_round_trips_and_rejects_stale_account_or_token_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = ChatGptService::new(temp.path().to_path_buf());
+    let mut row = registration(&["chatgpt.tokens.use.direct"]);
+    row.catalog = vec![CachedChatModel {
+        slug: "gpt-test".into(),
+        display_name: "Test model".into(),
+    }];
+    let mut data = StoreData::default();
+    data.active_id = Some("saved-id".into());
+    data.registrations.push(row);
+    service
+        .store()
+        .with_data(true, |stored| {
+            *stored = data;
+            Ok(())
+        })
+        .unwrap();
+
+    let reopened = ChatGptService::new(temp.path().to_path_buf());
+    assert_eq!(
+        cached_model_catalog(&reopened).unwrap().unwrap().1[0].slug,
+        "gpt-test"
+    );
+    assert!(
+        !store_model_catalog(&reopened, "another-account", "access-secret", Vec::new()).unwrap()
+    );
+    assert!(
+        !store_model_catalog(&reopened, "saved-id", "rotated-access-token", Vec::new()).unwrap()
+    );
+    assert_eq!(
+        cached_model_catalog(&service).unwrap().unwrap().1[0].slug,
+        "gpt-test"
+    );
 }

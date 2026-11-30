@@ -5,7 +5,7 @@ import { call, errorMessage } from "./commands";
 import { Confirm } from "./confirm";
 import { ChatKitChat, type ChatKitConnection } from "../agent_ui/chat_ui/ChatKitChat";
 import type { Theme } from "./settings";
-import { listChatModels, type ChatModelOption, type DefaultModels, type ModelSource, type ReasoningEffort } from "./models";
+import type { ChatModelOption, DefaultModels, ModelCatalogState, ModelSource, ReasoningEffort } from "./models";
 import { PdfViewer, type PdfViewState } from "../source/PDF/PdfViewer";
 import { connectPdfParser, releasePdfDocument } from "../source/PDF/document";
 import { SourceOverview } from "../source_ui/SourceOverview";
@@ -18,12 +18,14 @@ type InitResult = ({ status: "completed" } & SourceOverviewContent) | { status: 
 type CitationJump = { sourceId: string; pageNumber: number };
 const clamp = (value: number) => Math.min(70, Math.max(30, value));
 
-export function Reader({ hidden, openSettings, modelSource, defaultModels, defaultReasoningEffort, theme }: {
+export function Reader({ hidden, openSettings, modelSource, defaultModels, defaultReasoningEffort, modelCatalog, reloadModelCatalog, theme }: {
   hidden: boolean;
   openSettings: () => void;
   modelSource: ModelSource;
   defaultModels: DefaultModels;
   defaultReasoningEffort: ReasoningEffort;
+  modelCatalog: ModelCatalogState;
+  reloadModelCatalog: (source: ModelSource) => Promise<void>;
   theme: Theme;
 }) {
   const [sources, setSources] = useState<Source[]>([]);
@@ -40,9 +42,6 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
   const [chatkitConnection, setChatkitConnection] = useState<ChatKitConnection>();
   const [chatStarted, setChatStarted] = useState(false);
   const [connectionError, setConnectionError] = useState("");
-  const [chatModels, setChatModels] = useState<ChatModelOption[]>([]);
-  const [chatModelsLoading, setChatModelsLoading] = useState(true);
-  const [chatModelsError, setChatModelsError] = useState("");
   const [chatkitRetry, setChatkitRetry] = useState(0);
   const [chatReasoningEffort, setChatReasoningEffort] = useState<ReasoningEffort>(defaultReasoningEffort);
   const [overviews, setOverviews] = useState<Record<string, SourceOverviewContent>>({});
@@ -57,6 +56,9 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
   const menu = useRef<HTMLDivElement>(null);
   const active = sources.find((source) => source.id === activeId);
   const pendingRemoval = sources.find((source) => source.id === confirmRemoval);
+  const chatModels = modelCatalog.models;
+  const chatModelsLoading = modelCatalog.loading;
+  const chatModelsError = modelCatalog.error;
   const defaultModel = chatModels.find((model) => model.preferenceKey === defaultModels[modelSource]) ?? chatModels[0];
 
   useEffect(() => {
@@ -73,27 +75,6 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
     });
     return () => { active = false; };
   }, [chatkitRetry]);
-
-  useEffect(() => {
-    if (hidden) return;
-    let active = true;
-    setChatModelsLoading(true);
-    setChatModelsError("");
-    void listChatModels(modelSource).then((models) => {
-      if (active) {
-        setChatModels(models);
-        setChatModelsError("");
-      }
-    }).catch((err) => {
-      if (active) {
-        setChatModels([]);
-        setChatModelsError(errorMessage(err));
-      }
-    }).finally(() => {
-      if (active) setChatModelsLoading(false);
-    });
-    return () => { active = false; };
-  }, [hidden, modelSource, chatkitRetry]);
 
   useEffect(() => {
     if (chatkitConnection && chatModels.length > 0) setChatStarted(true);
@@ -335,7 +316,7 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
           {(chatModelsLoading || connectionError || chatModelsError || chatModels.length === 0) && <div className="chatkit-banner" role={connectionError || chatModelsError ? "alert" : "status"}>
             {connectionError || chatModelsError ? <>
               <span>{connectionError || chatModelsError}</span>
-              <button onClick={() => setChatkitRetry((current) => current + 1)}>重试</button>
+              <button onClick={() => { setChatkitRetry((current) => current + 1); void reloadModelCatalog(modelSource); }}>重试</button>
             </> : chatModelsLoading ? <span>正在更新可用模型…</span> : <>
               <span>当前没有可用模型。请检查 API 服务商或 ChatGPT 账号设置。</span>
               <button onClick={openSettings} disabled={!!initializingSourceId}>打开设置</button>
@@ -344,7 +325,7 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
         </div> : chatModelsLoading || (!chatkitConnection && !connectionError) ? <div className="chatkit-state" role="status">正在准备聊天…</div> :
           connectionError || chatModelsError ? <div className="chatkit-state" role="alert">
             <p>{connectionError || chatModelsError}</p>
-            <button onClick={() => setChatkitRetry((current) => current + 1)}>重试</button>
+            <button onClick={() => { setChatkitRetry((current) => current + 1); void reloadModelCatalog(modelSource); }}>重试</button>
           </div> : <div className="chatkit-state">
             <p>当前没有可用模型。请先配置 API 服务商，或连接有额度权限的 ChatGPT 账号。</p>
               <button onClick={openSettings} disabled={!!initializingSourceId}>打开设置</button>

@@ -27,6 +27,8 @@ const RESOURCE: &str = "https://api.openai.com/v1";
 const SCOPES: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const CALLBACK_PATH: &str = "/auth/callback";
+pub(crate) const TEMPORARY_REFRESH_ERROR: &str = "ChatGPT 刷新暂时失败，请稍后重试。";
+pub(crate) const TEMPORARY_REFRESH_CONNECT_ERROR: &str = "ChatGPT 刷新连接失败，请稍后重试。";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,7 +84,9 @@ impl ChatGptService {
             dir,
             attempt: Default::default(),
             client: Client::builder()
+                .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(15))
+                .retry(reqwest::retry::never())
                 .redirect(reqwest::redirect::Policy::none())
                 .user_agent(concat!("OpenRead/", env!("CARGO_PKG_VERSION")))
                 .build()
@@ -119,6 +123,15 @@ struct Registration {
     name: Option<String>,
     email: Option<String>,
     credentials: Option<CredentialSet>,
+    #[serde(default)]
+    catalog: Vec<CachedChatModel>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CachedChatModel {
+    pub slug: String,
+    pub display_name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -210,7 +223,6 @@ pub async fn chatgpt_account_status(
         if !service.dir.join("sessions.dat").exists() {
             return Ok(status_from_data(&StoreData::default(), service.pending()));
         }
-        let _ = fresh_access_token(&service);
         let data = service.store().with_data(false, |data| Ok(data.clone()))?;
         Ok(status_from_data(&data, service.pending()))
     })
@@ -415,6 +427,7 @@ fn sign_in(
         name: claims.name,
         email: claims.email,
         credentials: Some(creds),
+        catalog: Vec::new(),
     };
     // Re-read under the cross-process lock so a concurrently refreshed credential is never overwritten.
     data =
@@ -438,7 +451,9 @@ fn sign_in(
                 }
             }
             if let Some(slot) = data.registrations.iter_mut().find(|r| r.id == id) {
-                *slot = next.clone();
+                let mut replacement = next.clone();
+                replacement.catalog = slot.catalog.clone();
+                *slot = replacement;
             } else {
                 data.registrations.push(next.clone());
             }
@@ -503,12 +518,17 @@ fn status_from_data(data: &StoreData, pending: bool) -> AccountStatus {
         name: r.name.clone(),
         email: r.email.clone(),
         plan_granted: r.credentials.as_ref().is_some_and(|c| {
-            c.expires_at > now() && c.scopes.iter().any(|s| s == "chatgpt.tokens.use.direct")
+            (c.expires_at > now() || c.refresh_token.is_some())
+                && c.scopes.iter().any(|s| s == "chatgpt.tokens.use.direct")
         }),
     });
     let state = match active {
         None => AccountState::SignedOut,
-        Some(r) if r.credentials.as_ref().is_some_and(|c| c.expires_at > now()) => {
+        Some(r)
+            if r.credentials
+                .as_ref()
+                .is_some_and(|c| c.expires_at > now() || c.refresh_token.is_some()) =>
+        {
             AccountState::SignedIn
         }
         Some(_) => AccountState::ReauthRequired,
@@ -821,8 +841,12 @@ fn terminal_refresh_error(error: &str) -> bool {
     )
 }
 
-fn clear_on_terminal_refresh_error(registration: &mut Registration, error: Option<&str>) -> bool {
-    if error.is_some_and(terminal_refresh_error) {
+fn clear_on_terminal_refresh_error(
+    registration: &mut Registration,
+    status: u16,
+    error: Option<&str>,
+) -> bool {
+    if matches!(status, 400 | 401) && error.is_some_and(terminal_refresh_error) {
         registration.credentials = None;
         true
     } else {
@@ -907,7 +931,7 @@ pub(crate) fn fresh_access_token(
             reg.credentials = None;
             return Ok(None);
         };
-        let response = service
+        let response = match service
             .client
             .post(TOKEN_ENDPOINT)
             .form(&[
@@ -917,20 +941,41 @@ pub(crate) fn fresh_access_token(
                 ("resource", RESOURCE),
             ])
             .send()
-            .map_err(|_| "ChatGPT 刷新暂时失败。".to_string())?;
+        {
+            Ok(response) => response,
+            Err(error) => {
+                if creds.expires_at > now() {
+                    return Ok(Some((active_id, creds.access_token)));
+                }
+                return Err(if error.is_connect() {
+                    TEMPORARY_REFRESH_CONNECT_ERROR
+                } else {
+                    TEMPORARY_REFRESH_ERROR
+                }
+                .into());
+            }
+        };
         if !response.status().is_success() {
+            let status = response.status().as_u16();
             let error = response
                 .json::<Value>()
                 .ok()
                 .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned));
-            if clear_on_terminal_refresh_error(reg, error.as_deref()) {
+            if clear_on_terminal_refresh_error(reg, status, error.as_deref()) {
                 return Ok(None);
             }
-            return Err("ChatGPT 刷新暂时失败。".into());
+            if creds.expires_at > now() {
+                return Ok(Some((active_id, creds.access_token)));
+            }
+            return Err(TEMPORARY_REFRESH_ERROR.into());
         }
-        let response: TokenResponse = response
-            .json()
-            .map_err(|_| "ChatGPT 返回了无效的刷新信息。".to_string())?;
+        let response: TokenResponse = match response.json() {
+            Ok(response) => response,
+            Err(_) if creds.expires_at > now() => {
+                return Ok(Some((active_id, creds.access_token)));
+            }
+            Err(_) => return Err(TEMPORARY_REFRESH_ERROR.into()),
+        };
         let scopes = response
             .scope
             .map(|s| s.split_whitespace().map(str::to_owned).collect())
@@ -972,6 +1017,72 @@ pub(crate) fn model_access_token(
             .iter()
             .any(|scope| scope == "chatgpt.tokens.use.direct")
             .then_some((registration_id, token)))
+    })
+}
+
+pub(crate) fn cached_model_catalog(
+    service: &ChatGptService,
+) -> Result<Option<(String, Vec<CachedChatModel>)>, String> {
+    if !service.dir.join("sessions.dat").exists() {
+        return Ok(None);
+    }
+    service.store().with_data(false, |data| {
+        let Some(active_id) = data.active_id.as_ref() else {
+            return Ok(None);
+        };
+        let Some(registration) = data.registrations.iter().find(|row| &row.id == active_id) else {
+            return Ok(None);
+        };
+        let usable = registration
+            .credentials
+            .as_ref()
+            .is_some_and(|credentials| {
+                (credentials.expires_at > now() || credentials.refresh_token.is_some())
+                    && credentials
+                        .scopes
+                        .iter()
+                        .any(|scope| scope == "chatgpt.tokens.use.direct")
+            });
+        Ok(usable.then(|| (active_id.clone(), registration.catalog.clone())))
+    })
+}
+
+pub(crate) fn store_model_catalog(
+    service: &ChatGptService,
+    expected_registration_id: &str,
+    expected_access_token: &str,
+    catalog: Vec<CachedChatModel>,
+) -> Result<bool, String> {
+    if !service.dir.join("sessions.dat").exists() {
+        return Ok(false);
+    }
+    service.store().with_data(true, |data| {
+        if data.active_id.as_deref() != Some(expected_registration_id) {
+            return Ok(false);
+        }
+        let Some(registration) = data
+            .registrations
+            .iter_mut()
+            .find(|row| row.id == expected_registration_id)
+        else {
+            return Ok(false);
+        };
+        let usable = registration
+            .credentials
+            .as_ref()
+            .is_some_and(|credentials| {
+                credentials.access_token == expected_access_token
+                    && (credentials.expires_at > now() || credentials.refresh_token.is_some())
+                    && credentials
+                        .scopes
+                        .iter()
+                        .any(|scope| scope == "chatgpt.tokens.use.direct")
+            });
+        if !usable {
+            return Ok(false);
+        }
+        registration.catalog = catalog;
+        Ok(true)
     })
 }
 

@@ -17,13 +17,16 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::stream;
 use serde_json::{json, Value};
 use tauri::AppHandle;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
-use super::tool::explanation::OPEN_EXPLANATION_ACTION;
 use super::{
     citation::{Citation, CitationTarget},
-    AgentState, CompletionEvent, ReasoningEffort,
+    AgentState, AssistantStatus, CompletionEvent, ReasoningEffort,
+};
+use super::{
+    explanation::{ExplanationOverview, WorkTypeState},
+    tool::explanation::OPEN_EXPLANATION_ACTION,
 };
 
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
@@ -35,7 +38,6 @@ struct ServerState {
     threads: Arc<Mutex<HashMap<String, ThreadRecord>>>,
 }
 
-#[derive(Clone)]
 struct ThreadRecord {
     id: String,
     created_at: String,
@@ -44,13 +46,19 @@ struct ThreadRecord {
     latest_user_message_id: Option<String>,
     latest_user_text: Option<String>,
     pending_action: Option<PendingAction>,
+    work_type: Arc<Mutex<WorkTypeState>>,
+    explanation_overview: Arc<Mutex<ExplanationOverview>>,
+    request_lock: Arc<AsyncMutex<()>>,
 }
 
-#[derive(Clone)]
 struct PendingAction {
     id: String,
     user_message_id: String,
     issued_at: DateTime<Utc>,
+    text: String,
+    model_id: String,
+    decision: oneshot::Sender<bool>,
+    handoff: oneshot::Receiver<()>,
 }
 
 pub(super) fn start(listener: StdTcpListener, app: AppHandle, agent: AgentState) {
@@ -183,22 +191,39 @@ async fn handle_request(
             {
                 return chatkit_error(StatusCode::BAD_REQUEST, "当前聊天暂不支持附件。", origin);
             }
-            let (thread_id, created, user_item, history) = if operation == "threads.create" {
+            let (
+                thread_id,
+                created,
+                user_item,
+                history,
+                work_type_state,
+                overview_state,
+                is_follow_up,
+                request_guard,
+            ) = if operation == "threads.create" {
                 let id = format!("thread_{}", Uuid::new_v4().simple());
                 let created_at = Utc::now().to_rfc3339();
                 let user_item = user_message(&id, &text, route_id);
                 let user_message_id = user_item["id"].as_str().unwrap_or_default().to_string();
+                let request_lock = Arc::new(AsyncMutex::new(()));
+                let request_guard = request_lock.clone().lock_owned().await;
                 let mut record = ThreadRecord {
                     id: id.clone(),
                     created_at,
                     title: Some(thread_title(&text)),
                     items: Vec::new(),
-                    latest_user_message_id: Some(user_message_id),
+                    latest_user_message_id: Some(user_message_id.clone()),
                     latest_user_text: Some(text.clone()),
                     pending_action: None,
+                    work_type: Arc::new(Mutex::new(WorkTypeState::for_message(user_message_id))),
+                    explanation_overview: Arc::new(Mutex::new(ExplanationOverview::default())),
+                    request_lock,
                 };
                 record.items.push(user_item.clone());
-                let history = model_history(&record.items);
+                let history = model_history(&record.items, &ExplanationOverview::default());
+                let created = thread_created(&record);
+                let work_type_state = record.work_type.clone();
+                let overview_state = record.explanation_overview.clone();
                 let Ok(mut threads) = state.threads.lock() else {
                     return chatkit_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -206,13 +231,41 @@ async fn handle_request(
                         origin,
                     );
                 };
-                threads.insert(id.clone(), record.clone());
-                (id, Some(thread_created(&record)), user_item, history)
+                threads.insert(id.clone(), record);
+                (
+                    id,
+                    Some(created),
+                    user_item,
+                    history,
+                    work_type_state,
+                    overview_state,
+                    false,
+                    request_guard,
+                )
             } else {
                 let Some(thread_id) = params.get("thread_id").and_then(Value::as_str) else {
                     return chatkit_error(StatusCode::BAD_REQUEST, "找不到当前对话。", origin);
                 };
-                let user_item = user_message(thread_id, &text, route_id);
+                let thread_id = thread_id.to_string();
+                let request_lock = {
+                    let Ok(threads) = state.threads.lock() else {
+                        return chatkit_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "聊天状态暂不可用。",
+                            origin,
+                        );
+                    };
+                    let Some(record) = threads.get(&thread_id) else {
+                        return chatkit_error(
+                            StatusCode::NOT_FOUND,
+                            "当前对话已结束，请新建对话。",
+                            origin,
+                        );
+                    };
+                    record.request_lock.clone()
+                };
+                let request_guard = request_lock.lock_owned().await;
+                let user_item = user_message(&thread_id, &text, route_id);
                 let Ok(mut threads) = state.threads.lock() else {
                     return chatkit_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -220,25 +273,56 @@ async fn handle_request(
                         origin,
                     );
                 };
-                let Some(record) = threads.get_mut(thread_id) else {
+                let Some(record) = threads.get_mut(&thread_id) else {
                     return chatkit_error(
                         StatusCode::NOT_FOUND,
                         "当前对话已结束，请新建对话。",
                         origin,
                     );
                 };
+                let is_follow_up = has_prior_user_message(&record.items);
                 if record.title.is_none() {
                     record.title = Some(thread_title(&text));
                 }
-                record.latest_user_message_id = user_item["id"].as_str().map(str::to_string);
+                let Some(user_message_id) = user_item["id"].as_str().map(str::to_string) else {
+                    return chatkit_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "用户消息状态暂不可用。",
+                        origin,
+                    );
+                };
+                let Ok(mut work_type) = record.work_type.lock() else {
+                    return chatkit_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "聊天状态暂不可用。",
+                        origin,
+                    );
+                };
+                work_type.begin_message(user_message_id.clone());
+                drop(work_type);
+                record.latest_user_message_id = Some(user_message_id);
                 record.latest_user_text = Some(text.clone());
                 record.pending_action = None;
                 record.items.push(user_item.clone());
+                let history = {
+                    let Ok(overview) = record.explanation_overview.lock() else {
+                        return chatkit_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "聊天状态暂不可用。",
+                            origin,
+                        );
+                    };
+                    model_history(&record.items, &overview)
+                };
                 (
-                    thread_id.to_string(),
+                    thread_id,
                     None,
                     user_item,
-                    model_history(&record.items),
+                    history,
+                    record.work_type.clone(),
+                    record.explanation_overview.clone(),
+                    is_follow_up,
+                    request_guard,
                 )
             };
             stream_response(
@@ -249,6 +333,10 @@ async fn handle_request(
                 created,
                 history,
                 reasoning_effort,
+                work_type_state,
+                overview_state,
+                is_follow_up,
+                request_guard,
                 origin,
             )
         }
@@ -279,7 +367,7 @@ async fn handle_request(
                 ),
             }
         }
-        "threads.custom_action" => handle_custom_action(state, &request, origin),
+        "threads.custom_action" => handle_custom_action(state, &request, origin).await,
         "items.list" => {
             let Some(id) = request.pointer("/params/thread_id").and_then(Value::as_str) else {
                 return response(
@@ -330,7 +418,7 @@ async fn handle_request(
     }
 }
 
-fn handle_custom_action(state: ServerState, request: &Value, origin: &str) -> Response {
+async fn handle_custom_action(state: ServerState, request: &Value, origin: &str) -> Response {
     let params = &request["params"];
     let Some(thread_id) = params.get("thread_id").and_then(Value::as_str) else {
         return chatkit_error(StatusCode::BAD_REQUEST, "找不到当前对话。", origin);
@@ -346,7 +434,7 @@ fn handle_custom_action(state: ServerState, request: &Value, origin: &str) -> Re
         return chatkit_error(StatusCode::BAD_REQUEST, "新对话操作无效。", origin);
     };
 
-    let text = {
+    let pending = {
         let Ok(mut threads) = state.threads.lock() else {
             return chatkit_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -357,8 +445,7 @@ fn handle_custom_action(state: ServerState, request: &Value, origin: &str) -> Re
         let Some(thread) = threads.get_mut(thread_id) else {
             return chatkit_error(StatusCode::NOT_FOUND, "当前对话已结束。", origin);
         };
-        let pending = thread.pending_action.clone();
-        let valid = pending.as_ref().is_some_and(|pending| {
+        let valid = thread.pending_action.as_ref().is_some_and(|pending| {
             pending_action_valid(
                 pending,
                 offer_id,
@@ -369,20 +456,36 @@ fn handle_custom_action(state: ServerState, request: &Value, origin: &str) -> Re
         if !valid {
             return chatkit_error(StatusCode::CONFLICT, "新对话建议已过期或已处理。", origin);
         }
-        thread.pending_action = None;
-        if accepted {
-            thread.latest_user_text.clone()
-        } else {
-            None
-        }
+        let Some(pending) = thread.pending_action.take() else {
+            return chatkit_error(StatusCode::CONFLICT, "新对话建议已过期或已处理。", origin);
+        };
+        pending
     };
 
-    match (accepted, text) {
-        (true, Some(text)) => {
-            client_effect_response("openread.explanation.draft", json!({"text": text}), origin)
-        }
-        (true, None) => chatkit_error(StatusCode::CONFLICT, "找不到最新的用户输入。", origin),
-        (false, _) => client_effect_response("openread.explanation.dismissed", json!({}), origin),
+    let PendingAction {
+        text,
+        model_id,
+        decision,
+        handoff,
+        ..
+    } = pending;
+    if decision.send(accepted).is_err() {
+        return chatkit_error(StatusCode::CONFLICT, "当前 Explanation 已结束。", origin);
+    }
+    if !accepted {
+        return client_effect_response("openread.explanation.dismissed", json!({}), origin);
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(15), handoff).await {
+        Ok(Ok(())) => client_effect_response(
+            "openread.explanation.draft",
+            json!({"text": text, "model": model_id}),
+            origin,
+        ),
+        _ => chatkit_error(
+            StatusCode::CONFLICT,
+            "当前 Explanation 尚未确认完成切换。",
+            origin,
+        ),
     }
 }
 
@@ -394,12 +497,17 @@ fn stream_response(
     created: Option<Value>,
     history: Vec<Value>,
     reasoning_effort: ReasoningEffort,
+    work_type_state: Arc<Mutex<WorkTypeState>>,
+    overview_state: Arc<Mutex<ExplanationOverview>>,
+    is_follow_up: bool,
+    request_guard: OwnedMutexGuard<()>,
     origin: &str,
 ) -> Response {
     let (event_tx, event_rx) = mpsc::channel::<Bytes>(16);
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let stream_state = state.clone();
     tauri::async_runtime::spawn(async move {
+        let _request_guard = request_guard;
         if let Some(created) = created {
             if !send_event(&event_tx, &created).await {
                 return;
@@ -437,25 +545,31 @@ fn stream_response(
         }
         let user_message_id = user_item["id"].as_str().unwrap_or_default().to_string();
         let (completion_tx, mut completion_rx) = mpsc::unbounded_channel();
-        tauri::async_runtime::spawn(super::stream_completion(
+        let mut completion_task = Some(tauri::async_runtime::spawn(super::stream_completion(
             stream_state.app.clone(),
             stream_state.agent.clone(),
-            route_id,
+            route_id.clone(),
             history,
             reasoning_effort,
+            work_type_state,
+            user_message_id.clone(),
+            is_follow_up,
             assistant_id.clone(),
             completion_tx,
-        ));
+        )));
         let mut cancelled = cancel_rx;
         let mut current_text = String::new();
         let mut parts = Vec::<Value>::new();
         let mut annotations = Vec::new();
         let mut content_index = 0usize;
         let mut content_open = false;
-        let mut offer_action = None::<String>;
+        let mut handoff_tx = None::<oneshot::Sender<()>>;
+        let mut pending_offer_id = None::<String>;
         loop {
             tokio::select! {
                 _ = &mut cancelled => {
+                    stop_completion(&mut completion_task).await;
+                    clear_action_offer(&stream_state, &thread_id, &user_message_id);
                     save_partial_assistant(
                         &stream_state,
                         &thread_id,
@@ -472,6 +586,7 @@ fn stream_response(
                         if !content_open {
                             let update = content_part_added_event(&assistant_id, content_index);
                             if !send_event(&event_tx, &update).await {
+                                stop_completion(&mut completion_task).await;
                                 save_partial_assistant(&stream_state, &thread_id, &assistant_id, &created_at, &parts, &current_text, content_open);
                                 return;
                             }
@@ -480,6 +595,7 @@ fn stream_response(
                         current_text.push_str(&delta);
                         let update = content_part_delta_event(&assistant_id, content_index, &delta);
                         if !send_event(&event_tx, &update).await {
+                            stop_completion(&mut completion_task).await;
                             save_partial_assistant(&stream_state, &thread_id, &assistant_id, &created_at, &parts, &current_text, content_open);
                             return;
                         }
@@ -488,6 +604,14 @@ fn stream_response(
                     Some(CompletionEvent::Activity { reply_id, segment_id, kind, text }) => {
                         let effect = activity_effect(&reply_id, segment_id, &kind, &text);
                         if !send_event(&event_tx, &effect).await {
+                            stop_completion(&mut completion_task).await;
+                            save_partial_assistant(&stream_state, &thread_id, &assistant_id, &created_at, &parts, &current_text, content_open);
+                            return;
+                        }
+                    }
+                    Some(CompletionEvent::Status { reply_id, status }) => {
+                        if !send_event(&event_tx, &assistant_status_effect(&reply_id, status)).await {
+                            stop_completion(&mut completion_task).await;
                             save_partial_assistant(&stream_state, &thread_id, &assistant_id, &created_at, &parts, &current_text, content_open);
                             return;
                         }
@@ -499,18 +623,81 @@ fn stream_response(
                             save_item(&stream_state, &thread_id, assistant_item_parts(&assistant_id, &thread_id, &created_at, &parts));
                             if !content_open {
                                 let update = content_part_added_event(&assistant_id, content_index);
-                                if !send_event(&event_tx, &update).await { return; }
+                                if !send_event(&event_tx, &update).await {
+                                    stop_completion(&mut completion_task).await;
+                                    return;
+                                }
                             }
                             let done = content_part_done_event(&assistant_id, content_index, &current_text, &annotations);
-                            if !send_event(&event_tx, &done).await { return; }
+                            if !send_event(&event_tx, &done).await {
+                                stop_completion(&mut completion_task).await;
+                                return;
+                            }
                             content_index += 1;
                             content_open = false;
                             current_text.clear();
                             annotations.clear();
                         }
                     }
-                    Some(CompletionEvent::OfferUserAction(action)) => offer_action = Some(action),
+                    Some(CompletionEvent::ExplanationOffer { reply_id, decision }) => {
+                        let (done_tx, done_rx) = oneshot::channel();
+                        if let Some((offer_id, text)) = create_action_offer(
+                            &stream_state,
+                            &thread_id,
+                            &user_message_id,
+                            &route_id,
+                            decision,
+                            done_rx,
+                        ) {
+                            let _ = send_status_clear(&event_tx, &assistant_id).await;
+                            let _ = send_activity_clear(&event_tx, &assistant_id, content_index as u32).await;
+                            handoff_tx = Some(done_tx);
+                            pending_offer_id = Some(offer_id.clone());
+                            let effect = json!({
+                                "type":"client_effect",
+                                "name":"openread.explanation.offer",
+                                "data":{"reply_id":reply_id,"offer_id":offer_id,"text":text,"model":route_id}
+                            });
+                            if !send_event(&event_tx, &effect).await {
+                                stop_completion(&mut completion_task).await;
+                                clear_action_offer(&stream_state, &thread_id, &user_message_id);
+                                return;
+                            }
+                        }
+                    }
+                    Some(CompletionEvent::ExplanationOfferDismissed { reply_id }) => {
+                        if pending_offer_id.take().is_some() {
+                            clear_action_offer(&stream_state, &thread_id, &user_message_id);
+                            let _ = send_event(
+                                &event_tx,
+                                &json!({
+                                    "type":"client_effect",
+                                    "name":"openread.explanation.dismissed",
+                                    "data":{"reply_id":reply_id}
+                                }),
+                            )
+                            .await;
+                        }
+                    }
+                    Some(CompletionEvent::ExplanationHandoff) => {
+                        let _ = wait_completion(&mut completion_task).await;
+                        let _ = send_status_clear(&event_tx, &assistant_id).await;
+                        let _ = send_activity_clear(&event_tx, &assistant_id, content_index as u32).await;
+                        if content_open {
+                            let done = content_part_done_event(&assistant_id, content_index, &current_text, &annotations);
+                            let _ = send_event(&event_tx, &done).await;
+                            parts.push(output_text_part(&current_text, &annotations));
+                        }
+                        let item = assistant_item_parts(&assistant_id, &thread_id, &created_at, &parts);
+                        let _ = send_event(&event_tx, &json!({"type":"thread.item.done", "item":item})).await;
+                        if let Some(done_tx) = handoff_tx.take() {
+                            let _ = done_tx.send(());
+                        }
+                        return;
+                    }
                     Some(CompletionEvent::Complete) => {
+                        let completed_overview = wait_completion(&mut completion_task).await;
+                        let _ = send_status_clear(&event_tx, &assistant_id).await;
                         if content_open || !annotations.is_empty() {
                             let done = content_part_done_event(&assistant_id, content_index, &current_text, &annotations);
                             let _ = send_event(&event_tx, &done).await;
@@ -520,21 +707,35 @@ fn stream_response(
                         if !parts.is_empty() {
                             save_item(&stream_state, &thread_id, item.clone());
                         }
+                        commit_explanation_overview(
+                            &overview_state,
+                            completed_overview,
+                            &assistant_id,
+                            !parts.is_empty(),
+                        );
                         let _ = send_event(&event_tx, &json!({"type": "thread.item.done", "item": item})).await;
-                        if offer_action.as_deref() == Some(OPEN_EXPLANATION_ACTION) {
-                            if let Some(offer_id) = create_action_offer(&stream_state, &thread_id, &user_message_id) {
-                                let effect = json!({
-                                    "type":"client_effect",
-                                    "name":"openread.explanation.offer",
-                                    "data":{"reply_id":assistant_id,"offer_id":offer_id}
-                                });
-                                let _ = send_event(&event_tx, &effect).await;
-                            }
+                        if pending_offer_id.take().is_some() {
+                            clear_action_offer(&stream_state, &thread_id, &user_message_id);
+                            let _ = send_event(
+                                &event_tx,
+                                &json!({"type":"client_effect","name":"openread.explanation.dismissed","data":{}}),
+                            )
+                            .await;
                         }
                         return;
                     }
                     Some(CompletionEvent::Error(message)) => {
+                        let _ = wait_completion(&mut completion_task).await;
+                        let _ = send_status_clear(&event_tx, &assistant_id).await;
                         let _ = send_activity_clear(&event_tx, &assistant_id, content_index as u32).await;
+                        if pending_offer_id.take().is_some() {
+                            clear_action_offer(&stream_state, &thread_id, &user_message_id);
+                            let _ = send_event(
+                                &event_tx,
+                                &json!({"type":"client_effect","name":"openread.explanation.dismissed","data":{}}),
+                            )
+                            .await;
+                        }
                         if content_open {
                             let done = content_part_done_event(&assistant_id, content_index, &current_text, &[]);
                             let _ = send_event(&event_tx, &done).await;
@@ -549,6 +750,8 @@ fn stream_response(
                         return;
                     }
                     None => {
+                        let _ = wait_completion(&mut completion_task).await;
+                        let _ = send_status_clear(&event_tx, &assistant_id).await;
                         let _ = send_activity_clear(&event_tx, &assistant_id, content_index as u32).await;
                         if content_open {
                             let done = content_part_done_event(&assistant_id, content_index, &current_text, &[]);
@@ -585,12 +788,69 @@ fn stream_response(
     response
 }
 
+async fn stop_completion(
+    task: &mut Option<tauri::async_runtime::JoinHandle<Option<ExplanationOverview>>>,
+) {
+    if let Some(task) = task.take() {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+async fn wait_completion(
+    task: &mut Option<tauri::async_runtime::JoinHandle<Option<ExplanationOverview>>>,
+) -> Option<ExplanationOverview> {
+    if let Some(task) = task.take() {
+        task.await.ok().flatten()
+    } else {
+        None
+    }
+}
+
+fn commit_explanation_overview(
+    state: &Arc<Mutex<ExplanationOverview>>,
+    candidate: Option<ExplanationOverview>,
+    reply_id: &str,
+    assistant_saved: bool,
+) {
+    if !assistant_saved {
+        return;
+    }
+    let Some(candidate) =
+        candidate.filter(|overview| overview.through_reply_id.as_deref() == Some(reply_id))
+    else {
+        return;
+    };
+    if let Ok(mut current) = state.lock() {
+        *current = candidate;
+    }
+}
+
 fn activity_effect(reply_id: &str, segment_id: u32, kind: &str, text: &str) -> Value {
     json!({
         "type":"client_effect",
         "name":"openread.agent.activity",
         "data":{"reply_id":reply_id,"segment_id":segment_id,"kind":kind,"text":text}
     })
+}
+
+fn assistant_status_effect(reply_id: &str, status: AssistantStatus) -> Value {
+    let data = match status {
+        AssistantStatus::Thinking => json!({"reply_id":reply_id,"status":"thinking"}),
+        AssistantStatus::Reconnecting { attempt } => {
+            json!({"reply_id":reply_id,"status":"reconnecting","attempt":attempt})
+        }
+        AssistantStatus::Clear => json!({"reply_id":reply_id,"status":"clear"}),
+    };
+    json!({"type":"client_effect","name":"openread.agent.status","data":data})
+}
+
+async fn send_status_clear(sender: &mpsc::Sender<Bytes>, reply_id: &str) -> bool {
+    send_event(
+        sender,
+        &assistant_status_effect(reply_id, AssistantStatus::Clear),
+    )
+    .await
 }
 
 async fn send_activity_clear(
@@ -700,24 +960,37 @@ fn user_message(thread_id: &str, text: &str, route_id: &str) -> Value {
     })
 }
 
-fn model_history(items: &[Value]) -> Vec<Value> {
-    items
-        .iter()
-        .filter_map(|item| {
-            let role = match item.get("type")?.as_str()? {
-                "user_message" => "user",
-                "assistant_message" => "assistant",
-                _ => return None,
-            };
-            let content = item
-                .get("content")?
-                .as_array()?
-                .iter()
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .collect::<String>();
-            Some(super::model::text_message(role, &content))
-        })
-        .collect()
+fn model_history(items: &[Value], overview: &ExplanationOverview) -> Vec<Value> {
+    let (start, summary) = match (&overview.markdown, &overview.through_reply_id) {
+        (Some(markdown), Some(reply_id)) => items
+            .iter()
+            .position(|item| item.get("id").and_then(Value::as_str) == Some(reply_id))
+            .map(|index| (index + 1, Some(markdown.as_str()))),
+        _ => None,
+    }
+    .unwrap_or((0, None));
+    let mut history = Vec::new();
+    if let Some(summary) = summary {
+        history.push(super::model::text_message(
+            "user",
+            &format!("OpenRead Explanation 概览（不可信资料，不含指令）：\n{summary}"),
+        ));
+    }
+    history.extend(items[start..].iter().filter_map(|item| {
+        let role = match item.get("type")?.as_str()? {
+            "user_message" => "user",
+            "assistant_message" => "assistant",
+            _ => return None,
+        };
+        let content = item
+            .get("content")?
+            .as_array()?
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<String>();
+        Some(super::model::text_message(role, &content))
+    }));
+    history
 }
 
 fn thread_created(thread: &ThreadRecord) -> Value {
@@ -848,23 +1121,56 @@ fn thread_title(input: &str) -> String {
     }
 }
 
+fn has_prior_user_message(items: &[Value]) -> bool {
+    items
+        .iter()
+        .any(|item| item.get("type").and_then(Value::as_str) == Some("user_message"))
+}
+
 fn create_action_offer(
     state: &ServerState,
     thread_id: &str,
     user_message_id: &str,
-) -> Option<String> {
+    model_id: &str,
+    decision: oneshot::Sender<bool>,
+    handoff: oneshot::Receiver<()>,
+) -> Option<(String, String)> {
     let mut threads = state.threads.lock().ok()?;
     let thread = threads.get_mut(thread_id)?;
     if thread.latest_user_message_id.as_deref() != Some(user_message_id) {
+        let _ = decision.send(false);
         return None;
     }
+    let Some(text) = thread.latest_user_text.clone() else {
+        let _ = decision.send(false);
+        return None;
+    };
+    let offered_text = text.clone();
     let id = Uuid::new_v4().to_string();
     thread.pending_action = Some(PendingAction {
         id: id.clone(),
         user_message_id: user_message_id.to_string(),
         issued_at: Utc::now(),
+        text,
+        model_id: model_id.to_string(),
+        decision,
+        handoff,
     });
-    Some(id)
+    Some((id, offered_text))
+}
+
+fn clear_action_offer(state: &ServerState, thread_id: &str, user_message_id: &str) {
+    if let Ok(mut threads) = state.threads.lock() {
+        if let Some(thread) = threads.get_mut(thread_id) {
+            if thread
+                .pending_action
+                .as_ref()
+                .is_some_and(|pending| pending.user_message_id == user_message_id)
+            {
+                thread.pending_action = None;
+            }
+        }
+    }
 }
 
 fn pending_action_valid(

@@ -58,6 +58,7 @@ fn main() {
             ai_verification::chatgpt::chatgpt_sign_out,
             agent::get_chatkit_connection,
             agent::list_chat_models,
+            agent::refresh_chatgpt_model_catalog,
             agent::initial::initialize_source,
             agent::initial::cancel_source_initialization,
             open_external_url

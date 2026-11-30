@@ -1,19 +1,44 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use reqwest::{Response, StatusCode};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
+use uuid::Uuid;
 
 use crate::ai_verification::chatgpt::{self as auth, ChatGptService};
 
-use super::{AgentState, ModelRoute, Request, ToolChoice, WebCitation};
+use super::{
+    retry_on_connect, AgentState, ConnectRetryPolicy, ModelRoute, Request, ToolChoice, WebCitation,
+};
+
+pub(super) struct SentResponse {
+    pub response: Response,
+    pub client_request_id: String,
+}
+
+// Keep failures actionable without exposing request details.
+pub(super) fn send_error_message(is_timeout: bool, is_connect: bool) -> &'static str {
+    if is_timeout {
+        "连接 ChatGPT 超时，请检查网络后重试。"
+    } else if is_connect {
+        "无法连接 ChatGPT，请检查网络或代理设置。"
+    } else {
+        "ChatGPT 请求发送失败，请重试。"
+    }
+}
 
 pub(super) async fn send(
     app: &AppHandle,
     state: &AgentState,
     route: &ModelRoute,
     request: &Request,
-) -> Result<(Response, bool), String> {
+    use_search: bool,
+    retry_policy: ConnectRetryPolicy,
+    on_retry: &mut impl FnMut(u32),
+) -> Result<SentResponse, String> {
     let ModelRoute::Chatgpt {
         model_id,
         registration_id,
@@ -28,36 +53,76 @@ pub(super) async fn send(
     }
     let service = app.state::<ChatGptService>().inner().clone();
     let expected_registration_id = registration_id.clone();
-    let token = tauri::async_runtime::spawn_blocking(move || {
-        auth::model_access_token_for(&service, &expected_registration_id)
-    })
+    let client = state.chatgpt_client.clone();
+    let url = "https://api.openai.com/v1/responses";
+    let body = request_body(model_id, request, use_search);
+    retry_on_connect(
+        retry_policy,
+        || {
+            let service = service.clone();
+            let expected_registration_id = expected_registration_id.clone();
+            let client = client.clone();
+            let body = &body;
+            async move {
+                let token = tauri::async_runtime::spawn_blocking(move || {
+                    auth::model_access_token_for(&service, &expected_registration_id)
+                })
+                .await
+                .map_err(|_| SendError::Failure("无法读取 ChatGPT 授权。".into()))?
+                .map_err(SendError::Refresh)?
+                .ok_or_else(|| SendError::Failure("请先登录并授权使用 ChatGPT 额度。".into()))?;
+                let request_id = Uuid::new_v4().to_string();
+                client
+                    .post(url)
+                    .bearer_auth(token)
+                    .header("x-client-request-id", &request_id)
+                    .json(body)
+                    .timeout(Duration::from_secs(600))
+                    .send()
+                    .await
+                    .map(|response| SentResponse {
+                        response,
+                        client_request_id: request_id.clone(),
+                    })
+                    .map_err(|error| SendError::Request { error, request_id })
+            }
+        },
+        SendError::is_connect,
+        |attempt| on_retry(attempt),
+    )
     .await
-    .map_err(|_| "无法读取 ChatGPT 授权。".to_string())??
-    .ok_or_else(|| "请先登录并授权使用 ChatGPT 额度。".to_string())?;
+    .map_err(SendError::message)
+}
 
-    let client = &state.client;
-    let response = client
-        .post("https://api.openai.com/v1/responses")
-        .bearer_auth(&token)
-        .json(&request_body(model_id, request, true))
-        .send()
-        .await
-        .map_err(|_| "无法连接 ChatGPT。".to_string())?;
-    if response.status() != StatusCode::BAD_REQUEST || !has_search_tool(request) {
-        return Ok((response, false));
-    }
-    if request.tool_choice == ToolChoice::Required && !has_function_tool(request) {
-        return Err("ChatGPT 路由无法提供当前必需的联网搜索工具。".into());
+enum SendError {
+    Refresh(String),
+    Request {
+        error: reqwest::Error,
+        request_id: String,
+    },
+    Failure(String),
+}
+
+impl SendError {
+    fn is_connect(&self) -> bool {
+        match self {
+            Self::Refresh(message) => message == auth::TEMPORARY_REFRESH_CONNECT_ERROR,
+            Self::Request { error, .. } => error.is_connect(),
+            Self::Failure(_) => false,
+        }
     }
 
-    client
-        .post("https://api.openai.com/v1/responses")
-        .bearer_auth(token)
-        .json(&request_body(model_id, request, false))
-        .send()
-        .await
-        .map(|response| (response, true))
-        .map_err(|_| "无法连接 ChatGPT。".to_string())
+    fn message(self) -> String {
+        match self {
+            Self::Refresh(message) | Self::Failure(message) => message,
+            Self::Request { error, request_id } => {
+                format!(
+                    "{}（请求编号：{request_id}）",
+                    send_error_message(error.is_timeout(), error.is_connect())
+                )
+            }
+        }
+    }
 }
 
 pub(super) fn request_body(model: &str, request: &Request, use_search: bool) -> Value {
@@ -87,7 +152,7 @@ pub(super) fn request_body(model: &str, request: &Request, use_search: bool) -> 
         tools.push(json!({
             "type":"namespace",
             "name":"openread",
-            "description":"Read the user's imported sources and select an explanation workflow.",
+            "description":"Read imported sources, load skills, and select an Explanation work type.",
             "tools":functions
         }));
     }
@@ -179,18 +244,31 @@ fn responses_input(request: &Request) -> Vec<Value> {
     input
 }
 
-fn has_search_tool(request: &Request) -> bool {
+pub(super) fn has_search_tool(request: &Request) -> bool {
     request
         .tools
         .iter()
         .any(|tool| tool.get("type").and_then(Value::as_str) == Some("web_search"))
 }
 
+pub(super) fn error_rejects_search(body: &str, request: &Request) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let search_index = usize::from(has_function_tool(request));
+    let expected = format!("tools[{search_index}]");
+    value
+        .pointer("/error/param")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("param").and_then(Value::as_str))
+        .is_some_and(|param| param == format!("{expected}.type"))
+}
+
 fn is_search_tool(tool: &Value) -> bool {
     tool.get("type").and_then(Value::as_str) == Some("web_search")
 }
 
-fn has_function_tool(request: &Request) -> bool {
+pub(super) fn has_function_tool(request: &Request) -> bool {
     request
         .tools
         .iter()

@@ -32,6 +32,7 @@ const INITIAL_INSTRUCTIONS: &str = r#"
 
 const FINAL_OVERVIEW_INSTRUCTIONS: &str =
     "以上就是 Source 的全部内容。请结合本轮原文和既有概览整理完整概览，把下一部分关注点改为后续精读关注点，不输出下一段页码建议或隐藏页码标记。";
+const SOURCE_PARTITION_INSTRUCTIONS: &str = include_str!("overview_partition_prompt.md");
 const FINAL_SEARCH_INSTRUCTIONS: &str =
     "整理好概览后，再根据 Source 内容判断是否值得联网搜索其他人对相关主题的看法、相关学术成果或其他有助阅读的信息，并将外部资料与作者观点分开呈现。";
 const UNREADABLE_FINAL_INSTRUCTIONS: &str =
@@ -40,7 +41,7 @@ const PAGE_RANGE_INSTRUCTIONS: &str = "如有助于阅读后续内容，请在�
 const NO_PAGE_RANGE_INSTRUCTIONS: &str =
     "本轮不能给出新的页码范围建议；当前页尚未读完或上一条建议范围仍在处理中。不要输出页码建议或隐藏页码标记。";
 const COMPRESSION_INSTRUCTIONS: &str =
-    "本轮只压缩已经生成的 Markdown 概览草稿，不包含新的原文。保留草稿中已有的关注点类型和内容，不补充原文事实。";
+    "本轮只压缩已经生成的 Markdown 概览草稿，不包含新的原文。保留草稿中已有的关注点类型和内容，以及“建议分段阅读”一节中的范围和逻辑关系；不补充原文事实。";
 
 #[derive(Clone, Copy)]
 enum CompletionContext {
@@ -777,9 +778,17 @@ async fn request_completion(
                 Ok(())
             }
         };
-        let result =
-            model::stream_request(app, state, &request, wait_for_cancel(cancel), &mut on_event)
-                .await;
+        let result = model::stream_request(
+            app,
+            state,
+            &request,
+            wait_for_cancel(cancel),
+            model::ConnectRetryPolicy::Once,
+            |_| {},
+            || {},
+            &mut on_event,
+        )
+        .await;
         drop(on_event);
         match result {
             Ok(turn) => {
@@ -807,6 +816,7 @@ async fn request_completion(
                 images_rejected,
                 search_unavailable,
                 message,
+                ..
             }) => {
                 if search_unavailable {
                     use_search = false;
@@ -845,6 +855,8 @@ fn completion_instructions(context: CompletionContext, use_search: bool) -> Stri
         } => {
             instructions.push('\n');
             instructions.push_str(FINAL_OVERVIEW_INSTRUCTIONS);
+            instructions.push('\n');
+            instructions.push_str(SOURCE_PARTITION_INSTRUCTIONS);
             if use_search {
                 instructions.push_str(FINAL_SEARCH_INSTRUCTIONS);
             }
@@ -852,6 +864,8 @@ fn completion_instructions(context: CompletionContext, use_search: bool) -> Stri
         CompletionContext::UnreadableFinal => {
             instructions.push('\n');
             instructions.push_str(UNREADABLE_FINAL_INSTRUCTIONS);
+            instructions.push('\n');
+            instructions.push_str(SOURCE_PARTITION_INSTRUCTIONS);
             if use_search {
                 instructions.push_str(FINAL_SEARCH_INSTRUCTIONS);
             }

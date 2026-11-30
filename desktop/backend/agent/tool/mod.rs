@@ -16,7 +16,7 @@ pub mod source;
 
 pub use crate::agent::model::ModelToolCall as ToolCall;
 
-const MAX_TOOL_OUTPUT_BYTES: usize = 48_000;
+pub(crate) const MAX_TOOL_OUTPUT_BYTES: usize = 48_000;
 
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<ToolExecution, String>> + Send + 'a>>;
 pub type ToolHandler = for<'a> fn(&'a AppHandle, &'a ToolCall, &'a mut usize) -> ToolFuture<'a>;
@@ -75,8 +75,7 @@ pub struct ToolExecution {
 
 #[derive(Debug)]
 pub enum ToolAction {
-    AppendInstructions(String),
-    OfferUserAction(String),
+    SetWorkType(super::explanation::WorkType),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,16 +89,24 @@ pub struct SourceCitation {
 pub fn shared_registry() -> ToolRegistry {
     ToolRegistry::new(vec![
         ToolDefinition {
-            schema: json!({"type":"function","name":"list_sources","description":"列出当前已导入的 Source 及页数。每次新会话先调用它确认可用材料。","parameters":{"type":"object","properties":{},"additionalProperties":false}}),
+            schema: json!({"type":"function","name":"list_sources","description":"列出已初始化、当前可供 Explanation 使用的 Source 及页数。每条新消息的第一轮必须调用。未初始化的 Source 不会出现在结果中。","parameters":{"type":"object","properties":{},"additionalProperties":false}}),
             handler: list_sources,
         },
         ToolDefinition {
-            schema: json!({"type":"function","name":"get_overview","description":"读取指定 Source 已生成的 Markdown 概览；未初始化时会明确返回未初始化。","parameters":{"type":"object","properties":{"source_id":{"type":"string"}},"required":["source_id"],"additionalProperties":false}}),
+            schema: json!({"type":"function","name":"get_overview","description":"读取所选的一个或多个已初始化 Source 的 Markdown 概览。传空列表表示当前没有相关材料。每条新消息的第二轮必须调用。","parameters":{"type":"object","properties":{"source_ids":{"type":"array","items":{"type":"string"}}},"required":["source_ids"],"additionalProperties":false}}),
             handler: get_overview,
         },
         ToolDefinition {
-            schema: json!({"type":"function","name":"read_source","description":"读取 PDF 指定页范围的原文。每次最多 5 页；结果包含可引用的页码锚点。","parameters":{"type":"object","properties":{"source_id":{"type":"string"},"page_start":{"type":"integer","minimum":1},"page_end":{"type":"integer","minimum":1}},"required":["source_id","page_start","page_end"],"additionalProperties":false}}),
+            schema: json!({"type":"function","name":"read_source","description":"读取已初始化 PDF 指定页范围的原文。每次最多 5 页；结果包含可引用的页码锚点。","parameters":{"type":"object","properties":{"source_id":{"type":"string"},"page_start":{"type":"integer","minimum":1},"page_end":{"type":"integer","minimum":1}},"required":["source_id","page_start","page_end"],"additionalProperties":false}}),
             handler: read_source,
+        },
+        ToolDefinition {
+            schema: json!({"type":"function","name":"get_skill_menu","description":"查看 skill/ 根目录下可按需获取的开放 skill 及其概括。","parameters":{"type":"object","properties":{},"additionalProperties":false}}),
+            handler: get_skill_menu,
+        },
+        ToolDefinition {
+            schema: json!({"type":"function","name":"get_skill","description":"按 skill ID 读取 skill/ 根目录下某个开放 skill 的完整内容。","parameters":{"type":"object","properties":{"skill_id":{"type":"string","enum":markdown::OPEN_SKILL_IDS}},"required":["skill_id"],"additionalProperties":false}}),
+            handler: get_skill,
         },
     ])
 }
@@ -113,9 +120,17 @@ pub async fn dispatch(
     let definition = registry
         .find(&call.name)
         .ok_or_else(|| "请求了未注册或当前请求不可用的 Agent 工具。".to_string())?;
-    let _: Value =
-        serde_json::from_str(&call.arguments).map_err(|_| "工具参数不是有效 JSON。".to_string())?;
+    validate_tool_arguments(&call.arguments)?;
     (definition.handler)(app, call, citation_index).await
+}
+
+fn validate_tool_arguments(arguments: &str) -> Result<(), String> {
+    let value: Value =
+        serde_json::from_str(arguments).map_err(|_| "工具参数不是有效 JSON。".to_string())?;
+    if !value.is_object() {
+        return Err("工具参数必须是 JSON 对象。".into());
+    }
+    Ok(())
 }
 
 fn list_sources<'a>(app: &'a AppHandle, call: &'a ToolCall, _: &'a mut usize) -> ToolFuture<'a> {
@@ -130,7 +145,7 @@ fn list_sources<'a>(app: &'a AppHandle, call: &'a ToolCall, _: &'a mut usize) ->
         let mut sources = Vec::new();
         for source in workspace.list_sources()? {
             let page_count = source::pdf::page_count(&bridge, &workspace, &source.id).await;
-            sources.push(json!({"id": source.id, "name": source.name, "page_count": page_count, "initialized": source.has_overview}));
+            sources.push(json!({"id": source.id, "name": source.name, "page_count": page_count}));
         }
         encode_output(json!({"sources": sources}), Vec::new())
     })
@@ -141,13 +156,17 @@ fn get_overview<'a>(app: &'a AppHandle, call: &'a ToolCall, _: &'a mut usize) ->
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Args {
-            source_id: String,
+            source_ids: Vec<String>,
         }
         let args: Args = serde_json::from_str(&call.arguments)
             .map_err(|_| "get_overview 参数无效。".to_string())?;
-        let id = Uuid::parse_str(&args.source_id).map_err(|_| "Source ID 无效。".to_string())?;
-        let value = overview::get(&app.state::<Workspace>(), id)?;
-        encode_output(value, Vec::new())
+        let workspace = app.state::<Workspace>();
+        let mut overviews = Vec::with_capacity(args.source_ids.len());
+        for source_id in args.source_ids {
+            let id = Uuid::parse_str(&source_id).map_err(|_| "Source ID 无效。".to_string())?;
+            overviews.push(overview::get(&workspace, id)?);
+        }
+        encode_output(json!({"sources":overviews}), Vec::new())
     })
 }
 
@@ -168,15 +187,49 @@ fn read_source<'a>(
             .map_err(|_| "read_source 参数无效。".to_string())?;
         let source_id =
             Uuid::parse_str(&args.source_id).map_err(|_| "Source ID 无效。".to_string())?;
+        let workspace = app.state::<Workspace>();
+        if workspace.overview(source_id)?.is_none() {
+            return Err("Source 尚未初始化，当前不可供 Explanation 读取。".into());
+        }
         let (start, end) = source::pdf::page_range(
             &json!({"page_start":args.page_start,"page_end":args.page_end}),
         )?;
-        let workspace = app.state::<Workspace>();
         let bridge = app.state::<pdf::ParserBridge>();
         let (value, citations) =
             source::pdf::read_source(&bridge, &workspace, source_id, start, end, citation_index)
                 .await?;
         encode_output(value, citations)
+    })
+}
+
+fn get_skill_menu<'a>(_: &'a AppHandle, call: &'a ToolCall, _: &'a mut usize) -> ToolFuture<'a> {
+    Box::pin(async move {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {}
+        let _: Args = serde_json::from_str(&call.arguments)
+            .map_err(|_| "get_skill_menu 参数无效。".to_string())?;
+        encode_output(
+            json!({"skills":markdown::load_markdown("skill/README.md")?}),
+            Vec::new(),
+        )
+    })
+}
+
+fn get_skill<'a>(_: &'a AppHandle, call: &'a ToolCall, _: &'a mut usize) -> ToolFuture<'a> {
+    Box::pin(async move {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            skill_id: String,
+        }
+        let args: Args = serde_json::from_str(&call.arguments)
+            .map_err(|_| "get_skill 参数无效。".to_string())?;
+        let content = markdown::load_open_skill(&args.skill_id)?;
+        encode_output(
+            json!({"skill_id":args.skill_id,"content":content}),
+            Vec::new(),
+        )
     })
 }
 
