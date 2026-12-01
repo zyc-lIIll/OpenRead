@@ -2,13 +2,14 @@
 
 `source/PDF/` 显示当前 PDF，并提供页面状态、选区几何、解析桥和区域截图接口。`PdfViewer.tsx` 负责阅读交互，`PdfViewer.css` 定义样式，`document.ts` 对接 PDF.js 和解析命令，`geometry.ts` 处理归一化页内矩形。页码与缩放状态交回 `app_ui`，按 Source 标签保存。
 
-PDF 导入、阅读、逐页文字解析与初始化图像已接入。PDF.js worker、字体、字符映射和解码资源随前端打包。文字选区和区域截图接口可用，Annotation 的页面菜单和拖框交互尚未接入。
+PDF 导入、阅读、逐页文字解析与初始化图像已接入。PDF.js worker、字体、字符映射和解码资源随前端打包。PDF 文字选区会提供屏幕选区和稳定页内矩形给 Reader，用于打开当前 Annotation 浮窗。
 
 ## 阅读和解析接口
 
 - `pdfReadDocument(sourceId)` 返回页数。
 - `pdfReadPage(sourceId, pageNumber)` 返回该页文字、可见边界、旋转和 PDF 用户单位。读取不要求页面正在屏幕上。
 - `selectedPdfText(sourceId)` 返回当前页文字选区、页码和归一化矩形。
+- `PdfViewer` 在鼠标或键盘完成选区时将上述锚点、临时 DOM `Range` 和屏幕矩形通过 `onTextSelection` 交给 `app_ui`。屏幕矩形与 Range 只用于当次交互和重排标记，不写入稳定锚点。
 - `capturePdfRegion(sourceId, pageNumber, rect)` 返回指定区域的 PNG，可用于扫描页、公式和图片。
 - PDF 解析经 Rust bridge 校验 Source ID 和图像数据。Source 初始化页图最长边为 2,048 px，单张不超过 4 MiB。
 
@@ -18,4 +19,6 @@ PDF 导入、阅读、逐页文字解析与初始化图像已接入。PDF.js wor
 
 Explanation PDF 引用由 `app_ui` 激活 Source。阅读器等文档加载后验证页码并跳转。当前页状态按文件标签保留。
 
-产品目标还包括整页提问、拖动矩形框选和向 Annotation 传递截图及锚点。选中文字已有读取接口；整页/框选入口、截图预览和 Annotation 浮窗尚未实现。扫描 PDF 有文本层时可提取文字，无文本层时可把图像交给视觉模型；当前不做本地 OCR。需要密码的文件会在当前标签报告。
+PDF 文字选区入口目前可打开跨 Source/Explanation 双栏的 Annotation 浮窗。Reader 使用锚点可见矩形把编号标记放在左侧空白轨道；标记仅在对应 Source 为当前标签且选区仍与 PDF 可视区域相交时显示。临时 Range 断开或折叠时，会用 PDF 页内归一化矩形和当前 `PageViewport` 重新投影标记位置，支持页面旋转和缩放；页面几何尚未就绪时标记等页面渲染完成后显示。
+
+产品目标还包括整页提问、拖动矩形框选和向 Annotation 传递截图及锚点。整页/框选入口、截图预览和独立 Annotation Agent 尚未实现。扫描 PDF 有文本层时可提取文字，无文本层时可把图像交给视觉模型；当前不做本地 OCR。需要密码的文件会在当前标签报告。

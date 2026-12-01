@@ -2,7 +2,7 @@
 
 OpenRead 是面向多学科阅读任务的 Windows 桌面阅读器。用户在一个工作区管理原文，通过模型辅助阅读，并把阅读中形成的讲解、讨论和批注与原文关联起来。
 
-阅读工作区有三个产品模块。**Source** 是只读原文。**Explanation** 是围绕材料展开的主对话，产品目标还包括可保存和切换版本的讲解文档。**Annotation** 从原文、讲解或已有讨论中的位置打开局部对话，目标是把讨论整理为可追溯的便签。当前已实现 PDF 阅读、Source 初始化和 Explanation 主对话。Annotation、讲解版本和持久化尚未实现。
+阅读工作区有三个产品模块。**Source** 是只读原文。**Explanation** 是围绕材料展开的主对话，产品目标还包括可保存和切换版本的讲解文档。**Annotation** 从原文、讲解或已有讨论中的位置打开局部对话，目标是把讨论整理为可追溯的便签。当前已实现 PDF 阅读、Source 初始化和 Explanation 主对话；PDF 文字选区已有临时 Annotation 浮窗，Annotation Agent、消息内选区、便签和持久化尚未实现。
 
 ## 文档导航
 
@@ -28,11 +28,11 @@ ACR（Annotation Co-Reading）是 OpenRead 计划提供的开放阅读档案格�
 
 | 模块 | 当前状态 |
 | --- | --- |
-| 桌面工作区 | Tauri 欢迎页、设置和 Source/Explanation 双栏框架已实现。会话与 Source 工作区仅在当前运行期存在。 |
+| 桌面工作区 | Tauri 欢迎页、设置和全屏 Source/Explanation 双栏阅读台已实现；左上角 OpenRead 标志打开设置，左侧窄轨道只显示可见 Source 页面的批注编号。会话与 Source 工作区仅在当前运行期存在。 |
 | PDF Source | 已实现 PDF 导入、阅读、按页文字解析和页面图像。Markdown 标题、章节及图片源锚点解析已实现，Markdown 文件导入和阅读尚未实现。 |
 | Source 初始化 | 已实现 PDF 分段概览。使用页面文字和图像请求模型，最终概览还包括供 Explanation 参考的逻辑分段建议。概览保存在前后端内存中，不持久化。 |
-| Explanation | 已实现五类 work_type、开放 skill 按需获取、固定启动工具顺序、计划核对、双阶段输出控制、按需搜索、可点击引用和线程内摘要压缩。讲解文档版本及跨会话保存尚未实现。 |
-| Annotation | 目标包括选区或页面上下文、浮窗讨论、`comment` / `question` 便签和讨论关系。目前 Agent 与 UI 工作流尚未实现。 |
+| Explanation | 已实现五类 work_type、开放 skill 按需获取、固定启动工具顺序、计划核对、双阶段输出控制、按需搜索、可点击引用、线程内摘要压缩和运行期多 thread 标签。标签可删除，切换标签时其他会话继续生成。讲解文档版本及跨会话保存尚未实现。 |
+| Annotation | 当前 PDF Source 文字选区可打开跨双栏的可拖动、可缩放 ChatKit 浮窗，收起后在左侧轨道保留编号并可恢复会话。此 UI 临时复用 Explanation 后端。Annotation Agent、ChatKit 内选区、便签、附件和持久化尚未实现。 |
 | 模型和账号 | 支持恢复 ChatGPT 登录和上次的账号模型列表，启动时刷新目录。API 服务商模型来自本机配置。Explanation 的 ChatGPT 连接失败时可持续重连，用户可终止回复。Windows 安装环境中的登录、授权和真实模型请求仍待验收。 |
 | ACR 与其他格式 | ACR 读写和 PDF 以外的文件导入尚未实现。TXT、EPUB、DOC/DOCX、PPT/PPTX 为产品目标。 |
 | Windows 安装包 | 之前生成过 0.1.0 x64 未签名 NSIS 本地包。该包不代表当前工作区已重新打包、安装或完成真实模型验收。 |
@@ -50,7 +50,7 @@ desktop/
     agent_ui/
       chat_ui/                       共用 ChatKit 渲染、输入和模型选择
       explanation_ui/                Explanation 主对话入口
-      annotation_ui/                 Annotation 浮窗目标，尚未实现
+      annotation_ui/                 PDF 选区 Annotation 浮窗，聊天暂复用 Explanation
     source_ui/                       通用 Source 概览视图
     source/
       PDF/                            PDF 阅读、文本选区和区域截图接口
@@ -148,13 +148,13 @@ ChatGPT 路由可按需联网搜索。API Key 路由没有通用搜索实现，�
 
 Explanation 是围绕当前 Source 的主对话 Agent。它可以回答独立知识问题、讲解材料、伴读讨论或回顾。需要证据时先读概览，再按需回读 PDF 页面；引用从流式正文标记转换为可点击的 PDF 页或网页注释。
 
-新 thread 的首次消息依次 required 调用 `list_sources`、`get_overview`、`select_work_type`。已有 thread 的后续消息在概览后增加 required 的 `should_create_new_explanation` 建议轮；接受建议会结束当前 loop，并在新 thread 自动发送原问题和模型，拒绝后继续 work_type 选择。后续阶段一工具设为 auto；source 讲解和复盘会先建立本轮计划。阶段二完成正文后另有 required 的继续/结束控制轮；最终结束时以隐藏的 `overview_explanation` 更新当前线程唯一摘要，后续模型请求用摘要替代已概括的旧历史，ChatKit 仍保留完整显示记录。线程、work_type 和概览只在进程内存中。实现流程、上下文组装和阶段控制见[Explanation README](desktop/backend/agent/explanation/README.md)。
+新 thread 的首次消息依次 required 调用 `list_sources`、`get_overview`、`select_work_type`。已有 thread 的后续消息在概览后增加 required 的 `should_create_new_explanation` 建议轮；接受建议会结束当前 loop，并在新的 Explanation 标签中自动发送原问题和模型，拒绝后继续 work_type 选择。每个标签保留独立 ChatKit 会话，切换标签不会中断其他会话的生成。后续阶段一工具设为 auto；source 讲解和复盘会先建立本轮计划。阶段二完成正文后另有 required 的继续/结束控制轮；最终结束时以隐藏的 `overview_explanation` 更新当前线程唯一摘要，后续模型请求用摘要替代已概括的旧历史，ChatKit 仍保留完整显示记录。线程、work_type 和概览只在进程内存中。实现流程、上下文组装和阶段控制见[Explanation README](desktop/backend/agent/explanation/README.md)。
 
 ## Annotation
 
 Annotation 的目标入口包括选中文字或完整公式、PDF 页面及页面区域。它与锚点分开管理浮窗屏幕位置，允许关闭后恢复讨论、从回复继续追问，并把完整讨论整理为 `comment` 或 `question` 便签。用户无需事先选择便签类型。便签需要关联回完整讨论，ACR 也要保存锚点和关系。
 
-当前 Annotation Agent、浮窗 UI、便签和持久化都尚未实现。其规划接口与共用 Agent 公约的关系见[Annotation README](desktop/backend/agent/annotation/README.md)及 [Annotation UI README](desktop/frontend/agent_ui/annotation_ui/README.md)。
+当前前端已支持从 PDF Source 选择文字后打开 Annotation 浮窗。浮窗可以跨 Source/Explanation 两栏移动、从四边和角缩放；收起后，左侧空白轨道会在锚点仍位于可视 PDF 区域时显示编号，点击可恢复原 ChatKit 会话。会话仅存在当前运行期，聊天临时路由到 Explanation Agent。ChatKit iframe 内文字选区、其他内容类型、便签整理、独立 Annotation Agent 和持久化仍未实现。后端规划见[Annotation Agent README](desktop/backend/agent/annotation/README.md)，前端实现与边界见 [Annotation UI README](desktop/frontend/agent_ui/annotation_ui/README.md)。
 
 ## Windows 构建与发布
 

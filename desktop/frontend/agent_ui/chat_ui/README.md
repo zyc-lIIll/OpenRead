@@ -17,8 +17,11 @@ ChatGPT 与 API 服务商共用同一聊天入口。模型列表和不透明路�
 - ChatGPT 等待模型时显示「正在进行思考...」，连接故障重试时显示「正在尝试重新连接...」和次数。两种状态独立于取材和正文，用户可以通过「终止回复」停止连接尝试和等待。
 - Agent 清理 Activity 后可以进入正式输出，也可以在下一片段取材时再次显示 Activity。取消或错误会清理临时内容，并保留已经输出的正式文字与完成引用。
 - PDF EntitySource 引用点击后交给 Reader 激活对应 Source 并跳转页码。
-- 已有 thread 的后续消息可能在概览后触发“新开对话”确认。确认后当前 loop 结束，并把同一条用户问题和原模型自动发送到新 thread，不复制历史；自动交接失败时保留原问题并提供重试。
-- 当前线程只保存在运行期内存，附件和 Annotation 浮窗尚未接入。
+- Reader 为每个 Explanation thread 保留独立 ChatKit 会话。切换到其他标签只隐藏当前会话，不卸载它，因此后台回复继续流入原会话。
+- 已有 thread 的后续消息可能在概览后触发“新开对话”确认。确认后当前 loop 结束，Reader 新增一个 ChatKit 会话并把同一条用户问题和原模型自动发送到新 thread，不复制历史；自动交接失败时保留原问题并提供重试。
+- `initialDraft` 可在 ChatKit ready 后预填输入框，不会自动发送；`autoSend` 用于明确的跨 thread 交接。
+- Annotation 浮窗复用同一个 `ChatKitChat` 进行聊天和引用呈现。当前它临时调用 Explanation 后端；选区上下文由 Annotation 浮窗放进初始草稿。ChatKit iframe 没有公开消息文字选区回调，因此不能从 Explanation 或聊天回复中直接发起精确文本批注。
+- thread 只保存在运行期内存，附件和 Annotation Agent 尚未接入。
 
 ## ChatKit 部署
 

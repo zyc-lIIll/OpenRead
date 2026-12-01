@@ -11,7 +11,7 @@
 | `skill/` | 根目录保存共用阅读视角，Agent 子目录保存专属 Markdown 指引 | Explanation；未来 Annotation 可添加自己的指引 |
 | `CompletionEvent` | 将临时 Activity、正式正文、引用、片段完成、用户操作、完成和错误传给 ChatKit | 当前 Explanation |
 | `citation.rs` | 缓冲跨 chunk 引用标记，检查引用目标，计算正文位置 | 当前 Explanation |
-| `chatkit.rs` | 本机 ChatKit 协议、运行期线程、Explanation 概览压缩、事件转发、消息组装和引用注释 | 当前阅读台主对话 |
+| `chatkit.rs` | 本机 ChatKit 协议、运行期线程及列表、Explanation 概览压缩、事件转发、消息组装和引用注释 | 当前阅读台多标签主对话 |
 
 Source 初始化是独立流水线，有自己的进度、取消和结果接口。它共用 `model/` 和 PDF 上下文读取逻辑，但不使用对话 Agent 的显示事件。Annotation 目标将复用模型边界、对话显示事件和流式引用能力，并实现自己的 loop、请求策略及结束规则。
 
@@ -67,7 +67,7 @@ agent/
 ## 调用位置
 
 - Source 初始化从 `initial/mod.rs` 构造统一请求，使用 `model/`，通过独立接口报告进度和概览结果。
-- ChatKit 主对话在 `chatkit.rs` 调用 Explanation 入口，并在内存中维护每个 thread 的单份 Explanation 概览。同一 thread 的生成请求串行执行，等前一条助手消息保存后再构造下一条模型历史，避免并发回复移动摘要截断点。概览候选只有在对应完整助手消息保存后才提交；取消或失败会保留旧概览。模型输入用概览替代其覆盖的旧消息，并保留其后的未概括消息；界面仍使用完整线程记录。`explanation/agent_loop.rs` 管理 Explanation 的工具轮次、阶段和上下文；共用工具来自 `tool/`，正文引用交由 `citation.rs` 解析。
+- ChatKit 主对话在 `chatkit.rs` 调用 Explanation 入口，并在内存中维护每个 thread 的消息和单份 Explanation 概览；`threads.list` 只返回标签所需的 thread 元数据，`threads.delete` 删除运行期 thread 记录。新建建议确认按 `offer_id` 缓存并重放结果，避免客户端重试重复结束 loop；前端也会对重复交接事件去重。同一 thread 的生成请求串行执行，等前一条助手消息保存后再构造下一条模型历史，避免并发回复移动摘要截断点。概览候选只有在对应完整助手消息保存后才提交；取消或失败会保留旧概览。模型输入用概览替代其覆盖的旧消息，并保留其后的未概括消息；界面仍使用完整线程记录。`explanation/agent_loop.rs` 管理 Explanation 的工具轮次、阶段和上下文；共用工具来自 `tool/`，正文引用交由 `citation.rs` 解析。
 - 前端 `agent_ui/chat_ui/` 接收 ChatKit 输出并呈现 Activity、正文、引用和用户确认操作。当前 Annotation 尚未接入这些组件。
 
 Explanation 专属阶段流程和实现示例见 [Explanation README](explanation/README.md)。Source 初始化的分段、图像回退与取消见 [initial README](initial/README.md)。

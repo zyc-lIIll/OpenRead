@@ -8,12 +8,21 @@ import { listChatModels, readDefaultModels, readDefaultReasoningEffort, refreshC
 import "./theme.css";
 
 const MODEL_SOURCE_KEY = "openread-model-source";
+const BADGE_OPACITY_KEY = "openread-badge-opacity";
+
+function initialTheme(): Theme {
+  const saved = localStorage.getItem("openread-theme");
+  if (saved === "dark") return "black";
+  if (saved === "light") return "white";
+  return saved === "black" || saved === "white" || saved === "warm" || saved === "system" ? saved : "system";
+}
 
 function App() {
   const [page, setPage] = useState<"welcome" | "reader" | "settings">("welcome");
-  const [theme, setTheme] = useState<Theme>(() => {
-    const saved = localStorage.getItem("openread-theme");
-    return saved === "light" || saved === "dark" ? saved : "system";
+  const [theme, setTheme] = useState<Theme>(initialTheme);
+  const [badgeOpacity, setBadgeOpacity] = useState(() => {
+    const saved = Number(localStorage.getItem(BADGE_OPACITY_KEY));
+    return saved >= 20 && saved <= 100 ? saved : 72;
   });
   const [notice, setNotice] = useState("");
   const [account, setAccount] = useState<ChatGptAccountStatus>(signedOut);
@@ -43,6 +52,11 @@ function App() {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("openread-theme", theme);
   }, [theme]);
+
+  useEffect(() => {
+    document.documentElement.style.setProperty("--badge-opacity", `${badgeOpacity}%`);
+    localStorage.setItem(BADGE_OPACITY_KEY, String(badgeOpacity));
+  }, [badgeOpacity]);
 
   useEffect(() => saveDefaultModels(defaultModels), [defaultModels]);
   useEffect(() => saveDefaultReasoningEffort(defaultReasoningEffort), [defaultReasoningEffort]);
@@ -324,10 +338,11 @@ function App() {
 
   return <>
     {page === "welcome" && <main className="welcome">
+      <div className="welcome-mark" aria-hidden="true">
+        <img className="brand-mark-light" src={new URL("./assets/openread-logo.png", import.meta.url).href} alt="" />
+        <img className="brand-mark-dark" src={new URL("./assets/openread-logo-dark.png", import.meta.url).href} alt="" />
+      </div>
       <h1>OpenRead</h1>
-      <svg className="brand" viewBox="0 0 140 118" fill="none" aria-hidden="true">
-        <path d="M7 19Q7 15 12 16L69 33Q74 35 74 40V108Q74 112 69 110L12 94Q7 92 7 88V19Z M77 30L128 15Q133 13 133 18V86Q133 90 129 92L81 106" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"/>
-      </svg>
       <div className="welcome-actions">
         <button className="primary" disabled={authBusy || !accountStatusReady}
           onClick={() => void signIn(account.state === "reauthRequired" ? account.account?.registrationId : undefined)}>
@@ -346,6 +361,7 @@ function App() {
       modelSource={modelSource} defaultModels={defaultModels} defaultReasoningEffort={defaultReasoningEffort}
       modelCatalog={modelCatalogs[modelSource]} reloadModelCatalog={retryModelCatalog} theme={theme} />}
     {page === "settings" && <Settings back={() => setPage("reader")} theme={theme} setTheme={setTheme}
+      badgeOpacity={badgeOpacity} setBadgeOpacity={setBadgeOpacity}
       account={account} accountStatusReady={accountStatusReady} modelSource={modelSource} changeModelSource={changeModelSource}
       defaultModels={defaultModels} setDefaultModel={setDefaultModel} defaultReasoningEffort={defaultReasoningEffort}
       setDefaultReasoningEffort={setDefaultReasoningEffort}

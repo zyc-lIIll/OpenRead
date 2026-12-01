@@ -6,16 +6,18 @@ import type { DefaultModels, ModelCatalogs, ModelSource, ReasoningEffort } from 
 
 type Provider = { id: string; name: string; baseUrl: string; models: string[]; hasKey: boolean };
 type Draft = { id?: string; name: string; baseUrl: string; models: string[]; apiKey: string };
-export type Theme = "system" | "light" | "dark";
-type Section = "api" | "account" | "models" | "theme";
+export type Theme = "system" | "white" | "black" | "warm";
+type Section = "general" | "api" | "account";
 const themes = [
   ["system", "跟随系统", "随系统设置自动切换"],
-  ["light", "浅色", "明亮、清晰的外观"],
-  ["dark", "深色", "适合低光环境"],
+  ["white", "白色", "清晰的纸面阅读感"],
+  ["black", "黑色", "低亮度的深色界面"],
+  ["warm", "暖黄色", "柔和的暖色背景"],
 ] as const;
 
-export function Settings({ back, theme, setTheme, account, accountStatusReady, modelSource, changeModelSource, defaultModels, setDefaultModel, defaultReasoningEffort, setDefaultReasoningEffort, modelCatalogs, refreshApiCatalog, refreshChatGptCatalog, authError, authBusy, signIn, reLogin, cancelSignIn, signOut, remoteDisconnectNeeded }: {
+export function Settings({ back, theme, setTheme, badgeOpacity, setBadgeOpacity, account, accountStatusReady, modelSource, changeModelSource, defaultModels, setDefaultModel, defaultReasoningEffort, setDefaultReasoningEffort, modelCatalogs, refreshApiCatalog, refreshChatGptCatalog, authError, authBusy, signIn, reLogin, cancelSignIn, signOut, remoteDisconnectNeeded }: {
   back: () => void; theme: Theme; setTheme: (theme: Theme) => void;
+  badgeOpacity: number; setBadgeOpacity: (opacity: number) => void;
   accountStatusReady: boolean;
   modelSource: ModelSource; changeModelSource: (enabled: boolean) => void;
   defaultModels: DefaultModels; setDefaultModel: (source: ModelSource, preferenceKey: string) => void;
@@ -26,7 +28,7 @@ export function Settings({ back, theme, setTheme, account, accountStatusReady, m
   cancelSignIn: () => void; signOut: () => void;
   remoteDisconnectNeeded: boolean;
 }) {
-  const [section, setSection] = useState<Section>("api");
+  const [section, setSection] = useState<Section>("general");
   const [providers, setProviders] = useState<Provider[]>([]);
   const [draft, setDraft] = useState<Draft>();
   const [confirmRemoval, setConfirmRemoval] = useState<Provider>();
@@ -100,11 +102,26 @@ export function Settings({ back, theme, setTheme, account, accountStatusReady, m
     <p className="muted">管理你的模型服务商、账号和主题偏好。</p>
     <div className="settings-layout">
       <nav aria-label="设置分类">
+        <button aria-current={section === "general"} onClick={() => setSection("general")}>通用</button>
         <button aria-current={section === "api"} onClick={() => setSection("api")}>API Key</button>
         <button aria-current={section === "account"} onClick={() => setSection("account")}>账号</button>
-        <button aria-current={section === "models"} onClick={() => setSection("models")}>默认模型</button>
-        <button aria-current={section === "theme"} onClick={() => setSection("theme")}>主题</button>
       </nav>
+      {section === "general" && <section className="settings-panel">
+        <h2>外观与批注</h2>
+        <fieldset className="theme-options" aria-label="外观">
+          {themes.map(([value, label, detail]) => <label key={value}>
+            <input type="radio" name="theme" checked={theme === value} onChange={() => setTheme(value)} />
+            <span className={`theme-preview ${value}`} aria-hidden="true" />
+            <span><strong>{label}</strong><small>{detail}</small></span>
+          </label>)}
+        </fieldset>
+        <label className="badge-opacity-setting">
+          <span><strong>批注标记透明度</strong><small className="muted">控制阅读台左侧数字气泡的透明度。</small></span>
+          <input type="range" min="20" max="100" value={badgeOpacity}
+            onChange={(event) => setBadgeOpacity(Number(event.currentTarget.value))} />
+          <output>{badgeOpacity}%</output>
+        </label>
+      </section>}
       {section === "api" && <section className="settings-panel">
         <div className="row panel-heading">
           <div><h2>API Key 服务商</h2><p className="muted">为每个服务商配置 API 地址和模型。</p></div>
@@ -152,8 +169,8 @@ export function Settings({ back, theme, setTheme, account, accountStatusReady, m
           </fieldset>
         </form>}
       </section>}
-      {section === "models" && <section className="settings-panel">
-        <div><h2>默认模型</h2><p className="muted">默认模型用于新聊天和 Source 初始化；聊天中仍可手动切换。</p></div>
+      {section === "general" && <section className="settings-panel">
+        <div><h2>默认模型</h2><p className="muted">用于新聊天和 Source 初始化；聊天中仍可手动切换。</p></div>
         {(["api", "chatgpt"] as const).map((source) => {
           const choice = modelCatalogs[source];
           const selected = defaultModels[source] ?? "";
@@ -193,7 +210,7 @@ export function Settings({ back, theme, setTheme, account, accountStatusReady, m
         {modelCatalogs.api.error && <button onClick={() => void refreshApiCatalog()}>重新读取 API 模型</button>}
       </section>}
       {section === "account" && <section className="settings-panel">
-        <div className="panel-heading"><div><h2>ChatGPT 账号</h2><p className="muted">选择聊天使用的模型来源；开关不会退出账号。</p></div></div>
+        <div className="panel-heading"><div><h2>账号</h2><p className="muted">管理 ChatGPT 登录状态和模型额度授权。</p></div></div>
         {authError && <p className="error" role="alert">{authError}</p>}
         {!accountStatusReady && <p className="muted" role="status">正在读取 ChatGPT 账号状态…</p>}
         <article className="account-connection">
@@ -228,6 +245,7 @@ export function Settings({ back, theme, setTheme, account, accountStatusReady, m
         </article>
         {account.state === "signedIn" && !account.account?.planGranted &&
           <p className="muted account-source-hint">打开开关会为当前账号请求额度授权；取消或失败后仍使用 API Key 来源。</p>}
+        <p className="muted account-credit-note">额度来自于当前登录并授权的 ChatGPT 账号；API Key 用量由对应服务商单独计费。</p>
         {account.state === "signedOut" && account.registrations.length > 0 && <div className="saved-registrations">
           <strong>已保存的登录方式</strong>
           {account.registrations.map((registration, index) => <div className="row saved-registration" key={registration.id}>
@@ -238,16 +256,6 @@ export function Settings({ back, theme, setTheme, account, accountStatusReady, m
         </div>}
         {account.signInPending && <div className="row"><p className="muted">请在浏览器中完成登录或授权。</p><button onClick={cancelSignIn}>取消</button></div>}
         {remoteDisconnectNeeded && <p className="muted remote-disconnect" role="status">本机已退出，但远程吊销未确认。若要彻底断开连接，请前往 ChatGPT 设置中的已连接应用，移除 OpenRead。</p>}
-      </section>}
-      {section === "theme" && <section className="settings-panel">
-        <h2>主题</h2>
-        <fieldset className="theme-options" aria-label="外观">
-          {themes.map(([value, label, detail]) => <label key={value}>
-            <input type="radio" name="theme" checked={theme === value} onChange={() => setTheme(value)} />
-            <span className={`theme-preview ${value}`} aria-hidden="true" />
-            <span><strong>{label}</strong><small>{detail}</small></span>
-          </label>)}
-        </fieldset>
       </section>}
     </div>
     {confirmRemoval && <Confirm message={`删除服务商「${confirmRemoval.name}」？`}

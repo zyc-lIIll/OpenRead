@@ -1,14 +1,15 @@
-# Annotation UI 规划
+# Annotation UI
 
-`agent_ui/annotation_ui/` 规划选区入口、Annotation 浮窗聊天、便签显示和讨论恢复。目前没有对应 UI 实现，也未将 PDF 选区接口和基础 ChatKit 连接成 Annotation 工作流。
+`agent_ui/annotation_ui/` owns the floating-window shell for a Source annotation. It does not render chat messages: `AnnotationWindow.tsx` composes the shared [`../chat_ui/`](../chat_ui/README.md) `ChatKitChat` component and owns the annotation-specific quote header, drag/resize behavior, and collapse control.
 
-## 目标交互
+## Current interface
 
-- 从原文或讲解中的完整文字/公式、PDF/PPT 页面或 PDF 框选区域开启讨论。框选将截图作为可移除的输入附件。
-- 锚点描述原文位置；浮窗屏幕坐标单独管理。用户关闭浮窗后可恢复讨论，也可从具体回复继续追问。
-- `comment` 与 `question` 表示便签类型。用户无需预先分类，Agent 依据讨论整理便签；便签关联到完整讨论和锚点。
-- 浮窗复用 [`../chat_ui/`](../chat_ui/README.md) 的消息呈现，Annotation 自己传入入口上下文和关系。
+`AnnotationWindow` receives the PDF selection anchor, window position and bounds, ChatKit connection/model settings, and callbacks for close, move/resize, thread changes, citations, and handoff. Reader owns annotation sessions and the numbered markers in its empty left gutter. ChatKit remains mounted while the window is collapsed so the same conversation can be reopened.
 
-## 当前实现
+The current entry is PDF Source text selection only. Its small “向 OpenRead 提问” action is created by the PDF viewer callback; the window can move and resize across the Source and Explanation workspace. The marker is visible only while the anchor is in the active PDF's visible page area. Session, screen position, and marker state are in memory and are cleared when the app exits or the source is removed.
 
-PDF 的文字选区读取与区域截图接口已存在，页/区域入口、浮窗、附件预览、便签和上下文传递未实现。后端 Annotation Agent 规划见 [`desktop/backend/agent/annotation/README.md`](../../../backend/agent/annotation/README.md)。
+## Current limits
+
+There is no Annotation Agent/backend, note extraction or `comment` / `question` persistence. The floating chat currently routes through the existing ChatKit connection, which invokes the Explanation backend. ChatKit is an iframe and currently exposes no selected-message text callback, so exact text selection inside Explanation or Annotation replies is not wired. Other source formats, page/image selection, and attachments are not implemented.
+
+The PDF viewer provides the selection anchor contract in [`../../source/PDF/README.md`](../../source/PDF/README.md). Shared ChatKit behavior and the current Explanation service route are documented in [`../chat_ui/README.md`](../chat_ui/README.md) and the backend [`agent/chatkit.rs` module](../../../backend/agent/README.md).

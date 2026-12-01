@@ -17,7 +17,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::stream;
 use serde_json::{json, Value};
 use tauri::AppHandle;
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 use super::{
@@ -46,6 +46,7 @@ struct ThreadRecord {
     latest_user_message_id: Option<String>,
     latest_user_text: Option<String>,
     pending_action: Option<PendingAction>,
+    action_replay: Option<ActionReplay>,
     work_type: Arc<Mutex<WorkTypeState>>,
     explanation_overview: Arc<Mutex<ExplanationOverview>>,
     request_lock: Arc<AsyncMutex<()>>,
@@ -59,6 +60,35 @@ struct PendingAction {
     model_id: String,
     decision: oneshot::Sender<bool>,
     handoff: oneshot::Receiver<()>,
+}
+
+struct ActionReplay {
+    id: String,
+    accepted: bool,
+    result: watch::Receiver<Option<ActionResult>>,
+}
+
+enum ActionExecution {
+    Replay {
+        offer_id: String,
+        result: watch::Receiver<Option<ActionResult>>,
+    },
+    Start {
+        pending: PendingAction,
+        result: watch::Sender<Option<ActionResult>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ActionResult {
+    Handoff {
+        offer_id: String,
+        text: String,
+        model_id: String,
+    },
+    Dismissed {
+        offer_id: String,
+    },
 }
 
 pub(super) fn start(listener: StdTcpListener, app: AppHandle, agent: AgentState) {
@@ -215,6 +245,7 @@ async fn handle_request(
                     latest_user_message_id: Some(user_message_id.clone()),
                     latest_user_text: Some(text.clone()),
                     pending_action: None,
+                    action_replay: None,
                     work_type: Arc::new(Mutex::new(WorkTypeState::for_message(user_message_id))),
                     explanation_overview: Arc::new(Mutex::new(ExplanationOverview::default())),
                     request_lock,
@@ -303,6 +334,7 @@ async fn handle_request(
                 record.latest_user_message_id = Some(user_message_id);
                 record.latest_user_text = Some(text.clone());
                 record.pending_action = None;
+                record.action_replay = None;
                 record.items.push(user_item.clone());
                 let history = {
                     let Ok(overview) = record.explanation_overview.lock() else {
@@ -397,17 +429,39 @@ async fn handle_request(
                 ),
             }
         }
-        "threads.list" => response_json(
-            StatusCode::OK,
-            &json!({"data": [], "after": null, "has_more": false}),
-            Some(origin),
-        ),
+        "threads.list" => {
+            let Ok(threads) = state.threads.lock() else {
+                return response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "application/json",
+                    "{}",
+                    Some(origin),
+                );
+            };
+            response_json(
+                StatusCode::OK,
+                &json!({"data": thread_list(&threads), "after": null, "has_more": false}),
+                Some(origin),
+            )
+        }
         "threads.delete" => {
-            if let Some(id) = request.pointer("/params/thread_id").and_then(Value::as_str) {
-                if let Ok(mut threads) = state.threads.lock() {
-                    threads.remove(id);
-                }
-            }
+            let Some(id) = request.pointer("/params/thread_id").and_then(Value::as_str) else {
+                return response(
+                    StatusCode::BAD_REQUEST,
+                    "application/json",
+                    "{}",
+                    Some(origin),
+                );
+            };
+            let Ok(mut threads) = state.threads.lock() else {
+                return response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "application/json",
+                    "{}",
+                    Some(origin),
+                );
+            };
+            threads.remove(id);
             response_json(StatusCode::OK, &json!({}), Some(origin))
         }
         _ => chatkit_error(
@@ -434,7 +488,7 @@ async fn handle_custom_action(state: ServerState, request: &Value, origin: &str)
         return chatkit_error(StatusCode::BAD_REQUEST, "新对话操作无效。", origin);
     };
 
-    let pending = {
+    let execution = {
         let Ok(mut threads) = state.threads.lock() else {
             return chatkit_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -445,47 +499,131 @@ async fn handle_custom_action(state: ServerState, request: &Value, origin: &str)
         let Some(thread) = threads.get_mut(thread_id) else {
             return chatkit_error(StatusCode::NOT_FOUND, "当前对话已结束。", origin);
         };
-        let valid = thread.pending_action.as_ref().is_some_and(|pending| {
-            pending_action_valid(
+        if let Some(replay) = thread
+            .action_replay
+            .as_ref()
+            .filter(|replay| replay.id == offer_id && replay.accepted == accepted)
+        {
+            ActionExecution::Replay {
+                offer_id: replay.id.clone(),
+                result: replay.result.clone(),
+            }
+        } else {
+            let valid = thread.pending_action.as_ref().is_some_and(|pending| {
+                pending_action_valid(
+                    pending,
+                    offer_id,
+                    thread.latest_user_message_id.as_deref(),
+                    Utc::now(),
+                )
+            });
+            if !valid {
+                if thread
+                    .pending_action
+                    .as_ref()
+                    .is_some_and(|pending| pending.id == offer_id)
+                {
+                    thread.pending_action = None;
+                }
+                return action_result_response(
+                    ActionResult::Dismissed {
+                        offer_id: offer_id.to_string(),
+                    },
+                    origin,
+                );
+            }
+            let Some(pending) = thread.pending_action.take() else {
+                return action_result_response(
+                    ActionResult::Dismissed {
+                        offer_id: offer_id.to_string(),
+                    },
+                    origin,
+                );
+            };
+            let (result_sender, result_receiver) = watch::channel(None);
+            thread.action_replay = Some(ActionReplay {
+                id: offer_id.to_string(),
+                accepted,
+                result: result_receiver.clone(),
+            });
+            ActionExecution::Start {
                 pending,
-                offer_id,
-                thread.latest_user_message_id.as_deref(),
-                Utc::now(),
-            )
-        });
-        if !valid {
-            return chatkit_error(StatusCode::CONFLICT, "新对话建议已过期或已处理。", origin);
+                result: result_sender,
+            }
         }
-        let Some(pending) = thread.pending_action.take() else {
-            return chatkit_error(StatusCode::CONFLICT, "新对话建议已过期或已处理。", origin);
-        };
-        pending
     };
 
+    let (offer_id, result_receiver) = match execution {
+        ActionExecution::Replay { offer_id, result } => (offer_id, result),
+        ActionExecution::Start { pending, result } => {
+            let offer_id = pending.id.clone();
+            let result_receiver = result.subscribe();
+            tauri::async_runtime::spawn(async move {
+                result.send_replace(Some(finish_action(pending, accepted).await));
+            });
+            (offer_id, result_receiver)
+        }
+    };
+    action_result_response(
+        wait_for_action_result(result_receiver, &offer_id).await,
+        origin,
+    )
+}
+
+async fn finish_action(pending: PendingAction, accepted: bool) -> ActionResult {
     let PendingAction {
+        id,
         text,
         model_id,
         decision,
         handoff,
         ..
     } = pending;
-    if decision.send(accepted).is_err() {
-        return chatkit_error(StatusCode::CONFLICT, "当前 Explanation 已结束。", origin);
-    }
-    if !accepted {
-        return client_effect_response("openread.explanation.dismissed", json!({}), origin);
+    if decision.send(accepted).is_err() || !accepted {
+        return ActionResult::Dismissed { offer_id: id };
     }
     match tokio::time::timeout(std::time::Duration::from_secs(15), handoff).await {
-        Ok(Ok(())) => client_effect_response(
+        Ok(Ok(())) => ActionResult::Handoff {
+            offer_id: id,
+            text,
+            model_id,
+        },
+        _ => ActionResult::Dismissed { offer_id: id },
+    }
+}
+
+fn action_result_response(result: ActionResult, origin: &str) -> Response {
+    match result {
+        ActionResult::Handoff {
+            offer_id,
+            text,
+            model_id,
+        } => client_effect_response(
             "openread.explanation.draft",
-            json!({"text": text, "model": model_id}),
+            json!({"offer_id": offer_id, "text": text, "model": model_id}),
             origin,
         ),
-        _ => chatkit_error(
-            StatusCode::CONFLICT,
-            "当前 Explanation 尚未确认完成切换。",
+        ActionResult::Dismissed { offer_id } => client_effect_response(
+            "openread.explanation.dismissed",
+            json!({"offer_id": offer_id}),
             origin,
         ),
+    }
+}
+
+async fn wait_for_action_result(
+    mut receiver: watch::Receiver<Option<ActionResult>>,
+    offer_id: &str,
+) -> ActionResult {
+    loop {
+        if let Some(result) = receiver.borrow_and_update().clone() {
+            return result;
+        }
+        if receiver.changed().await.is_err() {
+            return ActionResult::Dismissed {
+                offer_id: offer_id.to_string(),
+            };
+        }
     }
 }
 
@@ -666,14 +804,14 @@ fn stream_response(
                         }
                     }
                     Some(CompletionEvent::ExplanationOfferDismissed { reply_id }) => {
-                        if pending_offer_id.take().is_some() {
+                        if let Some(offer_id) = pending_offer_id.take() {
                             clear_action_offer(&stream_state, &thread_id, &user_message_id);
                             let _ = send_event(
                                 &event_tx,
                                 &json!({
                                     "type":"client_effect",
                                     "name":"openread.explanation.dismissed",
-                                    "data":{"reply_id":reply_id}
+                                    "data":{"reply_id":reply_id,"offer_id":offer_id}
                                 }),
                             )
                             .await;
@@ -714,11 +852,11 @@ fn stream_response(
                             !parts.is_empty(),
                         );
                         let _ = send_event(&event_tx, &json!({"type": "thread.item.done", "item": item})).await;
-                        if pending_offer_id.take().is_some() {
+                        if let Some(offer_id) = pending_offer_id.take() {
                             clear_action_offer(&stream_state, &thread_id, &user_message_id);
                             let _ = send_event(
                                 &event_tx,
-                                &json!({"type":"client_effect","name":"openread.explanation.dismissed","data":{}}),
+                                &json!({"type":"client_effect","name":"openread.explanation.dismissed","data":{"offer_id":offer_id}}),
                             )
                             .await;
                         }
@@ -728,11 +866,11 @@ fn stream_response(
                         let _ = wait_completion(&mut completion_task).await;
                         let _ = send_status_clear(&event_tx, &assistant_id).await;
                         let _ = send_activity_clear(&event_tx, &assistant_id, content_index as u32).await;
-                        if pending_offer_id.take().is_some() {
+                        if let Some(offer_id) = pending_offer_id.take() {
                             clear_action_offer(&stream_state, &thread_id, &user_message_id);
                             let _ = send_event(
                                 &event_tx,
-                                &json!({"type":"client_effect","name":"openread.explanation.dismissed","data":{}}),
+                                &json!({"type":"client_effect","name":"openread.explanation.dismissed","data":{"offer_id":offer_id}}),
                             )
                             .await;
                         }
@@ -1008,6 +1146,34 @@ fn thread_value(thread: &ThreadRecord) -> Value {
     })
 }
 
+fn thread_list(threads: &HashMap<String, ThreadRecord>) -> Vec<Value> {
+    let mut threads = threads.values().collect::<Vec<_>>();
+    threads.sort_by(|a, b| {
+        match (
+            DateTime::parse_from_rfc3339(&a.created_at),
+            DateTime::parse_from_rfc3339(&b.created_at),
+        ) {
+            (Ok(a), Ok(b)) => a.cmp(&b),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+            (Err(_), Err(_)) => a.created_at.cmp(&b.created_at),
+        }
+        .then_with(|| a.id.cmp(&b.id))
+    });
+    threads
+        .into_iter()
+        .map(|thread| {
+            json!({
+                "id": thread.id,
+                "created_at": thread.created_at,
+                "title": thread.title,
+                "status": {"type": "active"},
+                "metadata": {}
+            })
+        })
+        .collect()
+}
+
 fn page(items: Vec<Value>) -> Value {
     json!({"data": items, "after": null, "has_more": false})
 }
@@ -1156,6 +1322,7 @@ fn create_action_offer(
         decision,
         handoff,
     });
+    thread.action_replay = None;
     Some((id, offered_text))
 }
 

@@ -5,6 +5,7 @@ import { getPdfDocument, normalizedPageRect, withPdfRangeFailure, type PdfPageRe
 import "./PdfViewer.css";
 
 export type PdfViewState = { page: number; zoom: number; fitWidth: number };
+export type PdfTextSelection = { selection: PdfSelection; range: Range; bounds: { left: number; top: number; right: number; bottom: number } };
 type InitializationControls = {
   hasOverview: boolean;
   busy: boolean;
@@ -15,7 +16,7 @@ type InitializationControls = {
   viewOverview: () => void;
   cancel: () => void;
 };
-type Props = { sourceId: string; name: string; state: PdfViewState; onState: (state: PdfViewState) => void; initialization: InitializationControls };
+type Props = { sourceId: string; name: string; state: PdfViewState; onState: (state: PdfViewState) => void; initialization: InitializationControls; onTextSelection?: (selection?: PdfTextSelection) => void; onPageGeometryChange?: () => void };
 const pageGeometry = new Map<string, { page: PDFPageProxy; viewport: PageViewport }>();
 const geometryKey = (sourceId: string, page: number) => `${sourceId}:${page}`;
 const renderOwners = new Set<string>();
@@ -146,7 +147,25 @@ export function selectedPdfText(sourceId: string): PdfSelection | undefined {
   return { sourceId, pageNumber: page, rect: normalizedPageRect(geometry.page, geometry.viewport, { x: bounds.left - pageRect.left, y: bounds.top - pageRect.top, width: bounds.right - bounds.left, height: bounds.bottom - bounds.top }), text: selection.toString() };
 }
 
-export function PdfViewer({ sourceId, name, state, onState, initialization, citationJump, onCitationJumped }: Props & {
+export function pdfSelectionClientRect(selection: PdfSelection): DOMRect | undefined {
+  const geometry = pageGeometry.get(geometryKey(selection.sourceId, selection.pageNumber));
+  const pageElement = document.querySelector<HTMLElement>(`.pdf-viewer[data-source-id="${CSS.escape(selection.sourceId)}"] .pdf-page[data-page-number="${selection.pageNumber}"]`);
+  if (!geometry || !pageElement) return;
+  const [left, bottom, right, top] = geometry.page.view;
+  const width = right - left, height = top - bottom;
+  const corners = [
+    [left + selection.rect.x * width, top - selection.rect.y * height],
+    [left + (selection.rect.x + selection.rect.width) * width, top - selection.rect.y * height],
+    [left + selection.rect.x * width, top - (selection.rect.y + selection.rect.height) * height],
+    [left + (selection.rect.x + selection.rect.width) * width, top - (selection.rect.y + selection.rect.height) * height],
+  ].map(([x, y]) => geometry.viewport.convertToViewportPoint(x, y));
+  const pageRect = pageElement.getBoundingClientRect();
+  const x = corners.map(([px]) => px), y = corners.map(([, py]) => py);
+  const x1 = Math.min(...x), y1 = Math.min(...y), x2 = Math.max(...x), y2 = Math.max(...y);
+  return new DOMRect(pageRect.left + x1, pageRect.top + y1, x2 - x1, y2 - y1);
+}
+
+export function PdfViewer({ sourceId, name, state, onState, initialization, citationJump, onCitationJumped, onTextSelection, onPageGeometryChange }: Props & {
   citationJump?: { sourceId: string; pageNumber: number };
   onCitationJumped?: (sourceId: string) => void;
 }) {
@@ -157,7 +176,10 @@ export function PdfViewer({ sourceId, name, state, onState, initialization, cita
   const [pageCount, setPageCount] = useState(0);
   const [width, setWidth] = useState(600);
   const [inputPage, setInputPage] = useState(String(state.page));
-  const onReady = useCallback((page: PDFPageProxy, viewport: PageViewport) => { pageGeometry.set(geometryKey(sourceId, page.pageNumber), { page, viewport }); }, [sourceId]);
+  const onReady = useCallback((page: PDFPageProxy, viewport: PageViewport) => {
+    pageGeometry.set(geometryKey(sourceId, page.pageNumber), { page, viewport });
+    onPageGeometryChange?.();
+  }, [onPageGeometryChange, sourceId]);
   const navigator = useRef<(page: number) => void>(() => {});
   const latestState = useRef(state);
   latestState.current = state;
@@ -236,6 +258,21 @@ export function PdfViewer({ sourceId, name, state, onState, initialization, cita
   function setZoom(zoom: number) {
     onState({ ...state, zoom: Math.min(2.5, Math.max(.5, Math.round(zoom * 10) / 10)) });
   }
+  function reportTextSelection() {
+    window.setTimeout(() => {
+      const root = scroll.current;
+      const currentSelection = window.getSelection();
+      const range = currentSelection?.rangeCount ? currentSelection.getRangeAt(0).cloneRange() : undefined;
+      const selection = selectedPdfText(sourceId);
+      if (!root || !range || !selection || !root.contains(range.commonAncestorContainer)) {
+        onTextSelection?.();
+        return;
+      }
+      const rect = range.getBoundingClientRect();
+      if (!rect.width || !rect.height) { onTextSelection?.(); return; }
+      onTextSelection?.({ selection, range, bounds: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom } });
+    }, 0);
+  }
   navigator.current = goToPage;
   useEffect(() => {
     return () => { for (const key of pageGeometry.keys()) if (key.startsWith(`${sourceId}:`)) pageGeometry.delete(key); };
@@ -270,7 +307,7 @@ export function PdfViewer({ sourceId, name, state, onState, initialization, cita
         const target = event.target;
         if (target instanceof Element && target.closest("button, input, select, textarea, [contenteditable='true']")) return;
         event.currentTarget.focus({ preventScroll: true });
-      }} onKeyDown={(event) => {
+      }} onMouseUp={reportTextSelection} onKeyUp={reportTextSelection} onKeyDown={(event) => {
         if (!event.ctrlKey || event.metaKey || event.altKey ||
           (event.target instanceof HTMLElement && (event.target.isContentEditable || event.target.closest("input, textarea, select, [contenteditable='true']")))) return;
         const zoomIn = event.key === "+" || (event.code === "Equal" && event.shiftKey) || event.code === "NumpadAdd";

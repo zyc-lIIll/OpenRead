@@ -6,12 +6,15 @@ use super::{
     allowed_origin, assistant_item, assistant_status_effect, authorized,
     commit_explanation_overview, content_part_added_event, content_part_delta_event,
     content_part_done_event, has_prior_user_message, model_history, output_text_part,
-    partial_assistant_item, pending_action_valid, preflight_response, thread_title, user_message,
-    user_text, PendingAction, ThreadRecord,
+    partial_assistant_item, pending_action_valid, preflight_response, thread_list, thread_title,
+    user_message, user_text, ActionResult, PendingAction, ThreadRecord,
 };
 use crate::agent::explanation::{ExplanationOverview, WorkType, WorkTypeState};
 use crate::agent::AssistantStatus;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 const MODEL_ID: &str = "f3d27c59-1f17-4124-860a-0e1f706294a8";
 
@@ -214,6 +217,116 @@ fn new_thread_title_comes_from_the_first_user_message() {
 }
 
 #[test]
+fn thread_list_returns_metadata_in_creation_order_without_messages() {
+    let threads = HashMap::from([
+        (
+            "fractional".into(),
+            test_thread("fractional", "2026-02-01T00:00:00.1Z", "Fractional"),
+        ),
+        (
+            "earlier".into(),
+            test_thread("earlier", "2026-01-31T23:59:59Z", "Earlier"),
+        ),
+        (
+            "whole".into(),
+            test_thread("whole", "2026-02-01T00:00:00Z", "Whole"),
+        ),
+        (
+            "offset".into(),
+            test_thread("offset", "2026-02-01T01:00:00+01:00", "Offset"),
+        ),
+    ]);
+
+    let listed = thread_list(&threads);
+
+    assert_eq!(listed.len(), 4);
+    assert_eq!(listed[0]["id"], "earlier");
+    assert_eq!(listed[0]["title"], "Earlier");
+    assert_eq!(listed[1]["id"], "offset");
+    assert_eq!(listed[2]["id"], "whole");
+    assert_eq!(listed[3]["id"], "fractional");
+    assert!(listed[0].get("items").is_none());
+}
+
+#[tokio::test]
+async fn accepted_action_is_completed_after_its_first_waiter_is_cancelled() {
+    let (sender, receiver) = tokio::sync::watch::channel(None);
+    let (decision, received_decision) = tokio::sync::oneshot::channel();
+    let (handoff, received_handoff) = tokio::sync::oneshot::channel();
+    let pending = PendingAction {
+        id: "offer-1".into(),
+        user_message_id: "user-1".into(),
+        issued_at: Utc::now(),
+        text: "Explain this again".into(),
+        model_id: MODEL_ID.into(),
+        decision,
+        handoff: received_handoff,
+    };
+    let worker = tokio::spawn(async move {
+        sender.send_replace(Some(super::finish_action(pending, true).await));
+    });
+    let first_waiter = tokio::spawn(super::wait_for_action_result(receiver.clone(), "offer-1"));
+    assert!(received_decision.await.unwrap());
+    first_waiter.abort();
+    handoff.send(()).unwrap();
+    worker.await.unwrap();
+
+    let result = ActionResult::Handoff {
+        offer_id: "offer-1".into(),
+        text: "Explain this again".into(),
+        model_id: MODEL_ID.into(),
+    };
+    assert_eq!(
+        super::wait_for_action_result(receiver, "offer-1").await,
+        result
+    );
+}
+
+#[tokio::test]
+async fn action_effects_include_offer_ids_for_retry_deduplication() {
+    async fn event(result: ActionResult) -> Value {
+        let response = super::action_result_response(result, "http://tauri.localhost");
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        serde_json::from_str(body.strip_prefix("data: ").unwrap().trim()).unwrap()
+    }
+
+    let handoff = event(ActionResult::Handoff {
+        offer_id: "offer-1".into(),
+        text: "Explain this again".into(),
+        model_id: MODEL_ID.into(),
+    })
+    .await;
+    assert_eq!(handoff["name"], "openread.explanation.draft");
+    assert_eq!(handoff["data"]["offer_id"], "offer-1");
+
+    let dismissed = event(ActionResult::Dismissed {
+        offer_id: "offer-1".into(),
+    })
+    .await;
+    assert_eq!(dismissed["name"], "openread.explanation.dismissed");
+    assert_eq!(dismissed["data"]["offer_id"], "offer-1");
+}
+
+fn test_thread(id: &str, created_at: &str, title: &str) -> ThreadRecord {
+    ThreadRecord {
+        id: id.into(),
+        created_at: created_at.into(),
+        title: Some(title.into()),
+        items: Vec::new(),
+        latest_user_message_id: None,
+        latest_user_text: None,
+        pending_action: None,
+        action_replay: None,
+        work_type: Arc::new(Mutex::new(WorkTypeState::for_message(format!("user-{id}")))),
+        explanation_overview: Arc::new(Mutex::new(ExplanationOverview::default())),
+        request_lock: Arc::new(tokio::sync::Mutex::new(())),
+    }
+}
+
+#[test]
 fn work_type_state_is_shared_within_a_thread_and_isolated_between_threads() {
     let shared_work_type = Arc::new(Mutex::new(WorkTypeState::for_message("user-a".into())));
     let next_turn_work_type = shared_work_type.clone();
@@ -226,6 +339,7 @@ fn work_type_state_is_shared_within_a_thread_and_isolated_between_threads() {
         latest_user_message_id: None,
         latest_user_text: None,
         pending_action: None,
+        action_replay: None,
         work_type: shared_work_type,
         explanation_overview: Arc::new(Mutex::new(ExplanationOverview::default())),
         request_lock: Arc::new(tokio::sync::Mutex::new(())),

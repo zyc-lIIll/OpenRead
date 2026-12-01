@@ -1,0 +1,50 @@
+.annotation-window {
+  position: absolute;
+  z-index: 24;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: visible;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  box-shadow: 0 10px 34px #0003;
+}
+.annotation-window[hidden] { display: none; }
+.annotation-dragbar {
+  display: flex;
+  min-height: 44px;
+  align-items: center;
+  gap: 9px;
+  padding: 4px 7px 4px 11px;
+  border-bottom: 1px solid var(--line);
+  border-radius: 10px 10px 0 0;
+  background: var(--field);
+  cursor: move;
+  touch-action: none;
+}
+.annotation-window-index { display: grid; width: 25px; height: 25px; flex: 0 0 25px; place-items: center; color: white; background: #1769f6; border-radius: 50%; font-size: 12px; }
+.annotation-window-title { display: grid; min-width: 0; line-height: 1.25; }
+.annotation-window-title strong { font-size: 13px; }
+.annotation-window-title small { color: var(--muted); font-size: 10px; }
+.annotation-window-close { width: 30px; height: 30px; margin-left: auto; padding: 0; font-size: 20px; line-height: 1; }
+.annotation-source-card { display: grid; max-height: 138px; gap: 4px; margin: 9px 10px 7px; padding: 8px 10px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--field); }
+.annotation-source-card > small { color: var(--muted); font-size: 10px; }
+.annotation-source-card blockquote { margin: 0; color: var(--ink); font: 12px/1.55 Georgia, "Microsoft YaHei UI", serif; white-space: pre-wrap; overflow-wrap: anywhere; }
+.annotation-chat-region { display: flex; min-height: 0; flex: 1; margin: 0 5px 5px; overflow: hidden; border-radius: 7px; }
+.annotation-chat-region > * { width: 100%; min-width: 0; min-height: 0; flex: 1; }
+.annotation-chat-region .chatkit-session { height: 100%; }
+.annotation-resize { position: absolute; z-index: 2; touch-action: none; }
+.annotation-resize-n, .annotation-resize-s { right: 8px; left: 8px; height: 7px; cursor: ns-resize; }
+.annotation-resize-n { top: -3px; }
+.annotation-resize-s { bottom: -3px; }
+.annotation-resize-e, .annotation-resize-w { top: 8px; bottom: 8px; width: 7px; cursor: ew-resize; }
+.annotation-resize-e { right: -3px; }
+.annotation-resize-w { left: -3px; }
+.annotation-resize-nw, .annotation-resize-ne, .annotation-resize-sw, .annotation-resize-se { width: 13px; height: 13px; }
+.annotation-resize-nw { top: -4px; left: -4px; cursor: nwse-resize; }
+.annotation-resize-se { right: -4px; bottom: -4px; cursor: nwse-resize; }
+.annotation-resize-ne { top: -4px; right: -4px; cursor: nesw-resize; }
+.annotation-resize-sw { bottom: -4px; left: -4px; cursor: nesw-resize; }
