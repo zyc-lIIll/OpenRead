@@ -5,7 +5,7 @@ import { getPdfDocument, normalizedPageRect, withPdfRangeFailure, type PdfPageRe
 import "./PdfViewer.css";
 
 export type PdfViewState = { page: number; zoom: number; fitWidth: number };
-export type PdfTextSelection = { selection: PdfSelection; range: Range; bounds: { left: number; top: number; right: number; bottom: number } };
+export type PdfTextSelection = { selection: PdfSelection; range: Range; excerpt: string; bounds: { left: number; top: number; right: number; bottom: number } };
 export type PdfAnnotationMark = { id: string; selection: PdfSelection };
 type InitializationControls = {
   hasOverview: boolean;
@@ -148,6 +148,16 @@ export function selectedPdfText(sourceId: string): PdfSelection | undefined {
   return { sourceId, pageNumber: page, rect: normalizedPageRect(geometry.page, geometry.viewport, { x: bounds.left - pageRect.left, y: bounds.top - pageRect.top, width: bounds.right - bounds.left, height: bounds.bottom - bounds.top }), text: selection.toString() };
 }
 
+function excerptAroundRange(root: HTMLElement, range: Range) {
+  const before = document.createRange();
+  before.selectNodeContents(root);
+  before.setEnd(range.startContainer, range.startOffset);
+  const start = before.toString().length;
+  const quote = range.toString();
+  const text = root.textContent ?? "";
+  return `${Array.from(text.slice(0, start)).slice(-150).join("")}${quote}${Array.from(text.slice(start + quote.length)).slice(0, 150).join("")}`;
+}
+
 export function pdfSelectionClientRect(selection: PdfSelection): DOMRect | undefined {
   const geometry = pageGeometry.get(geometryKey(selection.sourceId, selection.pageNumber));
   const pageElement = document.querySelector<HTMLElement>(`.pdf-viewer[data-source-id="${CSS.escape(selection.sourceId)}"] .pdf-page[data-page-number="${selection.pageNumber}"]`);
@@ -272,7 +282,11 @@ export function PdfViewer({ sourceId, name, state, onState, initialization, cita
       }
       const rect = range.getBoundingClientRect();
       if (!rect.width || !rect.height) { onTextSelection?.(); return; }
-      onTextSelection?.({ selection, range, bounds: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom } });
+      const page = (range.startContainer instanceof Element ? range.startContainer : range.startContainer.parentElement)?.closest<HTMLElement>(".pdf-page");
+      const textLayer = page?.querySelector<HTMLElement>(".textLayer");
+      const excerpt = textLayer && textLayer.contains(range.startContainer) && textLayer.contains(range.endContainer)
+        ? excerptAroundRange(textLayer, range) : selection.text;
+      onTextSelection?.({ selection, range, excerpt, bounds: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom } });
     }, 0);
   }
   navigator.current = goToPage;

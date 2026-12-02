@@ -89,7 +89,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   outline-offset: 2px;
 }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+button.primary:hover:not(:disabled) { color: var(--accent); border-color: var(--accent); background: var(--surface); filter: none; }
 button.quiet { background: transparent; border-color: transparent; }
 h1, h2, h3, p { margin: 0; }
 p + p { margin-top: 7px; }
@@ -156,8 +156,8 @@ p + p { margin-top: 7px; }
 .popover { position: absolute; z-index: 10; top: calc(100% + 5px); left: 0; min-width: 168px; padding: 5px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); box-shadow: var(--shadow); }
 .popover button { width: 100%; text-align: left; border-color: transparent; }
 .reader-body { position: relative; display: grid; min-width: 0; min-height: 0; grid-template-columns: 44px minmax(0, 1fr); overflow: hidden; }
-.annotation-gutter { position: relative; z-index: 3; min-width: 0; overflow: hidden; border-right: 1px solid var(--line); background: var(--window); }
-.annotation-marker { position: absolute; left: 7px; display: grid; width: 29px; height: 29px; place-items: center; padding: 0; border: 1px solid var(--accent); border-radius: 50%; background: rgb(var(--badge-rgb) / var(--badge-opacity, 72%)); box-shadow: 0 2px 9px rgb(var(--badge-rgb) / 20%); }
+.annotation-gutter { position: relative; z-index: 3; min-width: 0; overflow: hidden; background: transparent; }
+.annotation-marker { position: absolute; right: 0; display: grid; width: 29px; height: 29px; place-items: center; padding: 0; border: 1px solid var(--accent); border-radius: 50%; background: rgb(var(--badge-rgb) / var(--badge-opacity, 72%)); box-shadow: 0 2px 9px rgb(var(--badge-rgb) / 20%); }
 .annotation-marker-number { display: grid; width: 19px; height: 19px; place-items: center; color: var(--accent); border-radius: 50%; background: var(--surface); font-size: 11px; font-weight: 700; line-height: 1; }
 button.annotation-marker:hover:not(:disabled) { background: var(--accent); }
 .annotation-group-popover { position: absolute; z-index: 27; display: flex; width: min(270px, calc(100% - 56px)); max-height: 240px; flex-direction: column; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); box-shadow: var(--shadow); }
@@ -204,7 +204,7 @@ button.annotation-marker:hover:not(:disabled) { background: var(--accent); }
 .pdf-viewer-shell { display: flex; min-height: 0; flex: 1; }
 .source-name { margin: auto; padding: 20px; overflow-wrap: anywhere; text-align: center; }
 .selection-action { position: absolute; z-index: 18; display: flex; align-items: center; gap: 6px; padding: 6px 10px; color: #fff; border: 1px solid #125bda; border-radius: 7px; background: #1769f6; box-shadow: 0 3px 14px #0003; font-size: 12px; white-space: nowrap; }
-.selection-action:hover:not(:disabled) { background: #0f5bdc; }
+.selection-action:hover:not(:disabled) { color: #1769f6; border-color: #1769f6; background: var(--surface); }
 .toast { position: fixed; z-index: 40; right: 18px; bottom: 18px; padding: 9px 13px; color: #fff; border-radius: 8px; background: var(--accent); box-shadow: var(--shadow); }
 
 .settings { width: 100%; height: 100vh; height: 100dvh; min-height: 440px; padding: 18px clamp(22px, 5vw, 76px) 30px; overflow: auto; background: var(--window); }
@@ -279,7 +279,6 @@ button.annotation-marker:hover:not(:disabled) { background: var(--accent); }
 
 @media (max-width: 860px) {
   .reader-body { grid-template-columns: 44px minmax(0, 1fr); }
-  .annotation-marker { left: 7px; }
   .settings { padding-right: 18px; padding-left: 18px; }
   .settings-layout { grid-template-columns: 115px minmax(0, 1fr); gap: 10px; }
   .account-connection { flex-wrap: wrap; }

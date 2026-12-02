@@ -10,7 +10,7 @@ use super::{
     user_message, user_text, ActionResult, PendingAction, ThreadRecord,
 };
 use crate::agent::explanation::{ExplanationOverview, WorkType, WorkTypeState};
-use crate::agent::AssistantStatus;
+use crate::agent::{AssistantStatus, ThreadAgent};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -130,7 +130,7 @@ fn assistant_stream_adds_content_before_delta_and_finishes_in_order() {
 }
 
 #[test]
-fn unfinished_assistant_content_keeps_completed_citations_only() {
+fn unfinished_assistant_content_keeps_citations_on_each_part() {
     let completed = output_text_part(
         "A completed section.",
         &[serde_json::json!({"type":"annotation","index":2})],
@@ -141,6 +141,7 @@ fn unfinished_assistant_content_keeps_completed_citations_only() {
         "2026-01-01T00:00:00Z",
         &[completed],
         "Unfinished text",
+        &[serde_json::json!({"type":"annotation","index":3})],
         true,
     )
     .unwrap();
@@ -150,10 +151,7 @@ fn unfinished_assistant_content_keeps_completed_citations_only() {
         1
     );
     assert_eq!(item["content"][1]["text"], "Unfinished text");
-    assert!(item["content"][1]["annotations"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert_eq!(item["content"][1]["annotations"][0]["index"], 3);
 }
 
 #[test]
@@ -313,6 +311,7 @@ async fn action_effects_include_offer_ids_for_retry_deduplication() {
 fn test_thread(id: &str, created_at: &str, title: &str) -> ThreadRecord {
     ThreadRecord {
         id: id.into(),
+        client_session_id: None,
         created_at: created_at.into(),
         title: Some(title.into()),
         items: Vec::new(),
@@ -320,6 +319,7 @@ fn test_thread(id: &str, created_at: &str, title: &str) -> ThreadRecord {
         latest_user_text: None,
         pending_action: None,
         action_replay: None,
+        agent: ThreadAgent::Explanation,
         work_type: Arc::new(Mutex::new(WorkTypeState::for_message(format!("user-{id}")))),
         explanation_overview: Arc::new(Mutex::new(ExplanationOverview::default())),
         request_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -333,6 +333,7 @@ fn work_type_state_is_shared_within_a_thread_and_isolated_between_threads() {
     let separate_work_type = Arc::new(Mutex::new(WorkTypeState::for_message("user-b".into())));
     let thread = ThreadRecord {
         id: "thread-a".into(),
+        client_session_id: None,
         created_at: String::new(),
         title: None,
         items: Vec::new(),
@@ -340,6 +341,7 @@ fn work_type_state_is_shared_within_a_thread_and_isolated_between_threads() {
         latest_user_text: None,
         pending_action: None,
         action_replay: None,
+        agent: ThreadAgent::Explanation,
         work_type: shared_work_type,
         explanation_overview: Arc::new(Mutex::new(ExplanationOverview::default())),
         request_lock: Arc::new(tokio::sync::Mutex::new(())),

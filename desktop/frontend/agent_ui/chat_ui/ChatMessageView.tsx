@@ -3,7 +3,7 @@ import { MarkdownRenderer, type MarkdownCitation } from "../../source/markdown/M
 import type { ChatAnnotationMark, ChatCitation, ChatCitationTarget, ChatMessage, ChatTextSelection } from "./chatTypes";
 import "./chat.css";
 
-type MarkGroup = { key: string; start: number; end: number; items: ChatAnnotationMark[] };
+type MarkGroup = { key: string; left: number; top: number; items: ChatAnnotationMark[] };
 
 function textRange(root: HTMLElement, start: number, end: number) {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -43,6 +43,13 @@ function selectedOffsets(root: HTMLElement, range: Range) {
   return { start, end: start + quote.length, quote };
 }
 
+function anchorExcerpt(text: string, start: number, end: number) {
+  const before = Array.from(text.slice(0, start)).slice(-150).join("");
+  const quote = text.slice(start, end);
+  const after = Array.from(text.slice(end)).slice(0, 150).join("");
+  return `${before}${quote}${after}`;
+}
+
 function citationLabel(citation: ChatCitation) {
   if (citation.source.type === "url") return "↗";
   const page = citation.source.data?.pageNumber;
@@ -51,7 +58,7 @@ function citationLabel(citation: ChatCitation) {
 
 export function ChatMessageView({ message, marks, selectionEnabled, onCitationClick, onOpenExternal, onCreateAnnotation, onOpenAnnotation }: {
   message: ChatMessage;
-  marks: MarkGroup[];
+  marks: ChatAnnotationMark[];
   selectionEnabled: boolean;
   onCitationClick: (target: ChatCitationTarget) => void;
   onOpenExternal: (url: string) => void;
@@ -61,7 +68,7 @@ export function ChatMessageView({ message, marks, selectionEnabled, onCitationCl
   const body = useRef<HTMLDivElement>(null);
   const [selectionAction, setSelectionAction] = useState<{ selection: ChatTextSelection; left: number; top: number }>();
   const [openGroup, setOpenGroup] = useState<string>();
-  const [markPositions, setMarkPositions] = useState<Record<string, { left: number; top: number }>>({});
+  const [markGroups, setMarkGroups] = useState<MarkGroup[]>([]);
 
   const updateSelectionAction = useCallback(() => {
     const root = body.current;
@@ -77,10 +84,11 @@ export function ChatMessageView({ message, marks, selectionEnabled, onCitationCl
     }
     const offsets = selectedOffsets(root, range);
     if (!offsets.quote.trim()) { setSelectionAction(undefined); return; }
+    const excerpt = anchorExcerpt(root.textContent ?? "", offsets.start, offsets.end);
     const rect = range.getBoundingClientRect();
     const rootRect = root.closest<HTMLElement>(".chat-message")?.getBoundingClientRect() ?? root.getBoundingClientRect();
     setSelectionAction({
-      selection: { messageId: message.id, role: message.role, ...offsets,
+      selection: { messageId: message.id, role: message.role, ...offsets, excerpt,
         bounds: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom } },
       left: Math.max(4, Math.min(rootRect.width - 170, rect.left - rootRect.left)),
       top: Math.max(0, rect.top - rootRect.top - 34),
@@ -101,19 +109,37 @@ export function ChatMessageView({ message, marks, selectionEnabled, onCitationCl
 
   useLayoutEffect(() => {
     const root = body.current;
-    if (!root || !marks.length) { setMarkPositions({}); return; }
+    if (!root || !marks.length) { setMarkGroups([]); return; }
     const measure = () => {
-      const rootRect = root.closest<HTMLElement>(".chat-message")?.getBoundingClientRect() ?? root.getBoundingClientRect();
-      const next: Record<string, { left: number; top: number }> = {};
+      const article = root.closest<HTMLElement>(".chat-message");
+      if (!article) { setMarkGroups([]); return; }
+      const articleRect = article.getBoundingClientRect();
+      const listRect = article.closest<HTMLElement>(".chat-message-list")?.getBoundingClientRect() ?? articleRect;
+      const positions: { mark: ChatAnnotationMark; top: number }[] = [];
       for (const mark of marks) {
         const range = textRange(root, mark.start, mark.end);
         const rect = range?.getBoundingClientRect();
-        if (rect?.width && rect.height) next[mark.key] = {
-          left: Math.max(0, Math.min(rootRect.width - 22, rect.right - rootRect.left - 8)),
-          top: Math.max(0, rect.top - rootRect.top + rect.height / 2 - 10),
-        };
+        if (rect?.width && rect.height) positions.push({
+          mark,
+          top: Math.max(0, Math.min(articleRect.height - 20, rect.top - articleRect.top + rect.height / 2 - 10)),
+        });
       }
-      setMarkPositions(next);
+      positions.sort((a, b) => a.top - b.top);
+      const groups: { items: ChatAnnotationMark[]; sum: number; lastTop: number }[] = [];
+      for (const position of positions) {
+        const previous = groups.at(-1);
+        if (previous && position.top - previous.lastTop < 29) {
+          previous.items.push(position.mark);
+          previous.sum += position.top;
+          previous.lastTop = position.top;
+        } else groups.push({ items: [position.mark], sum: position.top, lastTop: position.top });
+      }
+      setMarkGroups(groups.map((group) => ({
+        key: group.items.map((item) => item.id).join("|"),
+        items: group.items,
+        left: listRect.left - articleRect.left - 26,
+        top: Math.max(0, Math.min(articleRect.height - 20, group.sum / group.items.length)),
+      })));
     };
     measure();
     const scroll = root.closest<HTMLElement>(".chat-message-scroll");
@@ -127,6 +153,10 @@ export function ChatMessageView({ message, marks, selectionEnabled, onCitationCl
       observer.disconnect();
     };
   }, [marks, message.parts]);
+
+  useEffect(() => {
+    if (openGroup && !markGroups.some((group) => group.key === openGroup)) setOpenGroup(undefined);
+  }, [markGroups, openGroup]);
 
   function onMouseUp(event: MouseEvent<HTMLDivElement>) {
     updateSelectionAction();
@@ -151,15 +181,15 @@ export function ChatMessageView({ message, marks, selectionEnabled, onCitationCl
           onOpenExternal={(event, url) => { event.preventDefault(); onOpenExternal(url); }} />;
       })}
     </div>
-    {marks.map((mark) => markPositions[mark.key] && <span key={mark.key} className="chat-annotation-pin-wrap"
-      style={{ left: markPositions[mark.key].left, top: markPositions[mark.key].top }}>
-      <button type="button" className="chat-annotation-pin" aria-label={mark.items.length === 1 ? "恢复批注" : `查看 ${mark.items.length} 条批注`}
-        title={mark.items.length === 1 ? "恢复批注" : `${mark.items.length} 条批注`} onClick={() => {
-          if (mark.items.length === 1) onOpenAnnotation(mark.items[0].id);
-          else setOpenGroup((current) => current === mark.key ? undefined : mark.key);
-        }}>{mark.items.length}</button>
-      {openGroup === mark.key && <div className="chat-annotation-list" role="dialog" aria-label={`${mark.items.length} 条批注`}>
-        {mark.items.map((item) => <button key={item.id} type="button" onClick={() => onOpenAnnotation(item.id)}>
+    {markGroups.map((group) => <span key={group.key} className="chat-annotation-pin-wrap"
+      style={{ left: group.left, top: group.top }}>
+      <button type="button" className="chat-annotation-pin" aria-label={group.items.length === 1 ? "恢复批注" : `查看 ${group.items.length} 条批注`}
+        title={group.items.length === 1 ? "恢复批注" : `${group.items.length} 条批注`} onClick={() => {
+          if (group.items.length === 1) onOpenAnnotation(group.items[0].id);
+          else setOpenGroup((current) => current === group.key ? undefined : group.key);
+        }}>{group.items.length}</button>
+      {openGroup === group.key && <div className="chat-annotation-list" role="dialog" aria-label={`${group.items.length} 条批注`}>
+        {group.items.map((item) => <button key={item.id} type="button" onClick={() => onOpenAnnotation(item.id)}>
           <strong>{item.title || "批注讨论"}</strong><span>{item.quote}</span>
         </button>)}
       </div>}
@@ -172,5 +202,3 @@ export function ChatMessageView({ message, marks, selectionEnabled, onCitationCl
     </button>}
   </article>;
 }
-
-export type { MarkGroup };

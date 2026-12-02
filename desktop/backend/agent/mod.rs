@@ -1,3 +1,4 @@
+pub mod annotation;
 mod chatkit;
 pub(crate) mod citation;
 pub mod explanation;
@@ -185,6 +186,12 @@ pub struct ChatModel {
 pub struct ChatKitConnection {
     url: String,
     token: String,
+}
+
+#[derive(Clone)]
+pub(crate) enum ThreadAgent {
+    Explanation,
+    Annotation(annotation::Context),
 }
 
 #[derive(Debug)]
@@ -603,12 +610,30 @@ pub(crate) async fn stream_completion(
     route_id: String,
     messages: Vec<Value>,
     reasoning_effort: ReasoningEffort,
+    thread_agent: ThreadAgent,
     work_type_state: Arc<Mutex<explanation::WorkTypeState>>,
     user_message_id: String,
     is_follow_up: bool,
     reply_id: String,
     sender: tokio::sync::mpsc::UnboundedSender<CompletionEvent>,
 ) -> Option<explanation::ExplanationOverview> {
+    if let ThreadAgent::Annotation(context) = thread_agent {
+        if let Err(error) = annotation::stream(
+            app,
+            state,
+            route_id,
+            messages,
+            reasoning_effort,
+            context,
+            reply_id,
+            sender.clone(),
+        )
+        .await
+        {
+            let _ = sender.send(CompletionEvent::Error(error));
+        }
+        return None;
+    }
     match explanation::stream(
         app,
         state,

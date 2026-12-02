@@ -71,7 +71,7 @@ function activityLabel(kind: string, name: string) {
 }
 
 export function ChatSession({ connection, models, defaultPreferenceKey, modelSource, reasoningEffort,
-  onReasoningEffortChange, theme, tabKey, initialThread, autoSend, initialDraft, annotationMarks = [],
+  onReasoningEffortChange, theme, tabKey, initialThread, autoSend, annotationContext, annotationMarks = [],
   onCitationClick, onCreateAnnotation, onOpenAnnotation, onHandoff, onRetryHandoff,
   onThreadIdChange, onThreadsChange }: ChatSessionProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -255,7 +255,11 @@ export function ChatSession({ connection, models, defaultPreferenceKey, modelSou
       const currentThread = newThread ? null : threadRef.current;
       const request = currentThread
         ? { type: "threads.add_user_message", params: { thread_id: currentThread, input: userInput(text, model) } }
-        : { type: "threads.create", params: { client_session_id: tabKey, input: userInput(text, model) } };
+        : { type: "threads.create", params: {
+          client_session_id: tabKey,
+          input: userInput(text, model),
+          ...(annotationContext ? { agent: { type: "annotation", context: annotationContext } } : {}),
+        } };
       const response = await chatRequest(connection, request, { signal: abortController.signal, modelSource, reasoningEffort });
       let streamFailed = false;
       for await (const event of readChatEvents(response, abortController.signal)) {
@@ -280,7 +284,7 @@ export function ChatSession({ connection, models, defaultPreferenceKey, modelSou
       setActivity(undefined);
       setAssistantStatus(undefined);
     }
-  }, [autoSend, connection, modelSource, reasoningEffort, tabKey, updateEvent]);
+  }, [annotationContext, autoSend, connection, modelSource, reasoningEffort, tabKey, updateEvent]);
 
   const openExternal = useCallback((url: string) => {
     const safe = safeExternalUrl(url);
@@ -380,7 +384,7 @@ export function ChatSession({ connection, models, defaultPreferenceKey, modelSou
     </div>}
     <ChatComposer models={models} defaultPreferenceKey={defaultPreferenceKey} modelSource={modelSource}
       reasoningEffort={reasoningEffort} onReasoningEffortChange={onReasoningEffortChange}
-      disabled={composerDisabled} generating={generating} initialDraft={initialDraft}
+      disabled={composerDisabled} generating={generating}
       onSend={(text, model) => sendMessage(text, model)} onStop={() => {
         offerActionGeneration.current++;
         setOffer(undefined);

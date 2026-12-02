@@ -91,4 +91,4 @@ flowchart TD
 
 ## 当前限制
 
-当前只对 PDF 提供原文工具和页码引用。ChatGPT 路由可提供内建搜索，通用 API 路由明确没有搜索实现。线程、消息和运行期引用只保存在当前进程；Annotation、跨会话持久化、讲解文档版本和 ACR 读写尚未实现。
+当前只对 PDF 提供原文工具和页码引用。ChatGPT 路由可提供内建搜索，通用 API 路由明确没有搜索实现。线程、消息和运行期引用只保存在当前进程；跨会话持久化、讲解文档版本和 ACR 读写尚未实现。Annotation 使用独立 Agent，详见 [Annotation README](../annotation/README.md)。

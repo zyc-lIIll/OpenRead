@@ -5,11 +5,11 @@
 ## 当前入口与接口
 
 - 欢迎页提供 ChatGPT 登录和直接进入阅读台使用 API Key 两种入口。
-- 阅读台管理 Source 标签、PDF 当前页与缩放状态、概览查看、右侧 Explanation thread 标签、共用 Chat UI 和引用跳转。左侧保留 44px 批注轨道，不渲染常驻导航菜单；左上角 OpenRead 标志打开设置。
+- 阅读台管理 Source 标签、PDF 当前页与缩放状态、概览查看、右侧 Explanation thread 标签、共用 Chat UI 和引用跳转。左侧保留 44px 批注标记区域，不画分隔线；标记贴近 Source 左边界，左上角 OpenRead 标志打开设置。
 - 设置分为通用、API Key、账号三栏。通用项包括默认模型、思考强度、黑/白/暖黄/跟随系统主题和批注标记透明度。服务商编辑表单可以提交用户输入的新 API Key；后端读取结果只返回 `hasKey`，不返回已保存的 Key。OAuth token 不交给前端。
 - PDF 导入后，用户可选择初始化本次导入的 Source。初始化逐个执行，可查看进度、取消并切回概览。
 
-当前已实现阅读台基础框架与 Explanation 主对话入口。PDF Source、Explanation 消息和 Annotation 消息内的文字选区可打开全局 Annotation 浮窗；该入口暂时复用 Explanation 后端。
+当前已实现阅读台基础框架、Explanation 主对话入口和独立 Annotation Agent。PDF Source、Explanation 消息和 Annotation 消息内的文字选区可打开全局 Annotation 浮窗；Source 概览或父 thread 对话与选区附近文字会作为隐藏上下文传入首轮，用户消息中只显示自己输入的问题。
 
 ## 阅读台产品约定
 
@@ -17,7 +17,7 @@
 - Explanation 标签各对应一个运行期 thread。隐藏标签的 OpenRead Chat UI 会话保持挂载并继续生成；“＋”创建空白对话。标签上的垃圾桶删除对话前会确认，删除后不能恢复；删除当前标签时切换到相邻标签，删除最后一个标签时保留新的空白对话。接受 Agent 的新建建议会新增标签，并自动把原问题和原模型发送到新 thread，不复制旧历史。
 - Source 移除只从本次工作区移除后端导入副本，原文件保留；其关联批注会从界面移除并清理对应运行期 threads，若清理失败会显示可重试提示。移除非当前标签时保持当前选择；移除当前标签时优先选择右侧，再选择左侧仍存在的标签。
 - 两栏可拖动或键盘调整，比例范围为 30%–70%。中央分隔线 1px 并留出可操作热区。Source 与 Explanation 标签栏高 36px，内容过多时横向滚动。
-- 阅读台使用顶满窗口的布局，左侧 44px 批注轨道按锚点可见状态显示编号气泡；相邻标记会合并为数量气泡，点开后可选讨论恢复。浮窗可以跨 Source 与 Explanation 移动、四边和角缩放；收起会保留会话并留下原文淡标记。
+- 阅读台使用顶满窗口的布局，左侧 44px 批注标记区域按锚点可见状态显示编号气泡；标记靠近 Source 左边界，区域不画分隔线，相邻标记按实际位置合并为数量气泡，点开后可选讨论恢复。浮窗可以跨 Source 与 Explanation 移动、四边和角缩放；收起会保留会话并留下原文淡标记。
 - `source/PDF/PdfViewer.tsx` 回传 PDF 选区并绘制淡锚点；Native Chat UI 在用户或助手消息内回传选中文字和消息偏移。Reader 统一拥有批注会话。浮窗壳位于 `agent_ui/annotation_ui/AnnotationWindow.tsx`，消息和输入由 `agent_ui/chat_ui/` 提供。标记和会话只保存在当前运行期。切换 Source 后，非当前 PDF Source 的标记隐藏；锚点离开 PDF 可视区域时轨道标记隐藏。确认删除批注会删除对应运行期 thread。
 - 阅读台在 Source 初始化和 Explanation / Annotation 回复生成期间可切换到设置；Reader 保持挂载，后台任务继续运行。收起 Annotation 也保留已挂载的 OpenRead Chat UI 会话。
 - 主题仅改变应用 UI，PDF 页面保持文件原本外观。欢迎页和设置页使用最底层淡水墨图片；阅读台不叠加装饰背景。

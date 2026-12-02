@@ -1,5 +1,6 @@
-import { useCallback, useRef, useState, type PointerEvent, type KeyboardEvent } from "react";
+import { useCallback, useRef, type PointerEvent, type KeyboardEvent } from "react";
 import { ChatSession, type ChatConnection, type ChatThreadSummary, type ChatTextSelection, type ChatCitationTarget, type ChatAnnotationMark, type ExplanationHandoff } from "../chat_ui/ChatSession";
+import type { AnnotationLaunchContext } from "../chat_ui/chatTypes";
 import type { Theme } from "../../app_ui/settings";
 import type { ChatModelOption, ModelSource, ReasoningEffort } from "../../app_ui/models";
 import "./annotation.css";
@@ -7,7 +8,7 @@ import "./annotation.css";
 export type AnnotationPosition = { left: number; top: number; width: number; height: number };
 
 export function AnnotationWindow({ id, number, quote, anchorLabel, position, bounds, open, connection, models, defaultPreferenceKey,
-  modelSource, reasoningEffort, onReasoningEffortChange, theme, initialDraft, autoSend, annotationMarks,
+  modelSource, reasoningEffort, onReasoningEffortChange, theme, annotationContext, autoSend, annotationMarks,
   onPositionChange, onClose, onDelete, onHandoff, onCreateAnnotation, onOpenAnnotation,
   onRetryHandoff, onThreadIdChange, onThreadsChange, onCitationClick, zIndex, onFocus }: {
   id: string;
@@ -24,7 +25,7 @@ export function AnnotationWindow({ id, number, quote, anchorLabel, position, bou
   reasoningEffort: ReasoningEffort;
   onReasoningEffortChange: (effort: ReasoningEffort) => void;
   theme: Theme;
-  initialDraft?: string;
+  annotationContext: AnnotationLaunchContext;
   autoSend?: ExplanationHandoff;
   annotationMarks: ChatAnnotationMark[];
   onPositionChange: (id: string, position: AnnotationPosition) => void;
@@ -41,7 +42,6 @@ export function AnnotationWindow({ id, number, quote, anchorLabel, position, bou
   onFocus: (id: string) => void;
 }) {
   const gesture = useRef<{ id: number; side: string; x: number; y: number; rect: AnnotationPosition } | undefined>(undefined);
-  const [firstDraft] = useState(initialDraft);
   const handlePositionChange = useCallback((next: AnnotationPosition) => onPositionChange(id, next), [id, onPositionChange]);
   const handleClose = useCallback(() => onClose(id), [id, onClose]);
   const handleDelete = useCallback(() => onDelete(id), [id, onDelete]);
@@ -100,7 +100,7 @@ export function AnnotationWindow({ id, number, quote, anchorLabel, position, bou
     onPointerMove={move} onPointerUp={finish} onPointerCancel={finish}>
     <div className="annotation-dragbar" onPointerDown={(event) => start(event, "move")}>
       <span className="annotation-window-index">{number}</span>
-      <div className="annotation-window-title"><strong>批注讨论</strong><small>暂用 Explanation 聊天服务</small></div>
+      <div className="annotation-window-title"><strong>批注讨论</strong><small>Annotation Agent</small></div>
       <div className="annotation-window-actions" onPointerDown={(event) => event.stopPropagation()}>
         <button type="button" className="quiet annotation-window-delete" aria-label="删除批注" title="删除批注"
           onClick={handleDelete}>
@@ -120,7 +120,7 @@ export function AnnotationWindow({ id, number, quote, anchorLabel, position, bou
       <ChatSession connection={connection} models={models} defaultPreferenceKey={defaultPreferenceKey}
         modelSource={modelSource} reasoningEffort={reasoningEffort} onReasoningEffortChange={onReasoningEffortChange}
         theme={theme} tabKey={id} annotationMarks={annotationMarks}
-        initialThread={null} autoSend={autoSend} initialDraft={firstDraft} onCitationClick={onCitationClick}
+        initialThread={null} autoSend={autoSend} annotationContext={annotationContext} onCitationClick={onCitationClick}
         onCreateAnnotation={onCreateAnnotation} onOpenAnnotation={onOpenAnnotation}
         onHandoff={handleHandoff} onRetryHandoff={handleRetryHandoff}
         onThreadIdChange={handleThreadIdChange} onThreadsChange={handleThreadsChange} />

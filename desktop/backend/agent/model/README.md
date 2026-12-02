@@ -145,5 +145,5 @@ flowchart TD
 - `mod.rs` 定义统一请求、结果、事件、路由入口、通用 SSE 帧读取、取消优先级和通用错误处理。
 - `chatgpt.rs` 转换 Responses 请求，处理 ChatGPT 授权检查、内建搜索、来源引用、图像拒绝和专属续传上下文。
 - `other.rs` 转换通用 Chat Completions 请求，处理消息、函数调用、图像及该协议的流事件。
-- Source 初始化在 `agent/initial/` 使用统一请求获取概览更新。Explanation 在 `agent/explanation/` 使用同一入口完成多轮工具和正文循环。两者共享模型协议，不共享业务阶段。
-- Annotation 目前未实现，接入时应构造相同的 OpenRead 请求并自行管理它的 Agent loop。
+- Source 初始化在 `agent/initial/` 使用统一请求获取概览更新。Explanation 在 `agent/explanation/`、Annotation 在 `agent/annotation/` 使用同一入口完成各自的工具和正文循环。三个调用方共享模型协议，不共享业务阶段。
+- Annotation 在 `agent/annotation/` 构造相同的 OpenRead 请求并自行管理 auto 工具循环；它与 Explanation 共用模型层，不共用业务阶段。

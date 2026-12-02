@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { ChatModelOption, ModelSource, ReasoningEffort } from "../../app_ui/models";
 import "./chat.css";
 
 export function ChatComposer({ models, defaultPreferenceKey, modelSource, reasoningEffort, onReasoningEffortChange, disabled,
-  generating, initialDraft, onSend, onStop }: {
+  generating, onSend, onStop }: {
   models: ChatModelOption[];
   defaultPreferenceKey?: string;
   modelSource: ModelSource;
@@ -11,13 +11,13 @@ export function ChatComposer({ models, defaultPreferenceKey, modelSource, reason
   onReasoningEffortChange: (effort: ReasoningEffort) => void;
   disabled: boolean;
   generating: boolean;
-  initialDraft?: string;
   onSend: (text: string, model: string) => Promise<boolean>;
   onStop: () => void;
 }) {
   const defaultModel = useMemo(() => models.find((model) => defaultPreferenceKey
     ? model.preferenceKey === defaultPreferenceKey : false) ?? models[0], [defaultPreferenceKey, models]);
-  const [text, setText] = useState(initialDraft ?? "");
+  const [text, setText] = useState("");
+  const textarea = useRef<HTMLTextAreaElement>(null);
   const draftVersion = useRef(0);
   const [model, setModel] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -25,15 +25,40 @@ export function ChatComposer({ models, defaultPreferenceKey, modelSource, reason
   useEffect(() => {
     if (!model || !models.some((item) => item.id === model)) setModel(defaultModel?.id ?? "");
   }, [defaultModel, model, models]);
+
+  useLayoutEffect(() => {
+    const element = textarea.current;
+    if (!element) return;
+    const resize = () => {
+      element.style.height = "auto";
+      const height = Math.min(element.scrollHeight, 180);
+      element.style.height = `${height}px`;
+      element.style.overflowY = element.scrollHeight > 180 ? "auto" : "hidden";
+    };
+    resize();
+    const container = element.parentElement;
+    if (!container) return;
+    let width = container.clientWidth;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width === width) return;
+      width = entry.contentRect.width;
+      resize();
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [text]);
+
   async function send() {
     const value = text.trim();
     if (!value || !model || disabled || generating || submitting) return;
-    const submittedVersion = draftVersion.current;
+    const draft = text;
+    const submittedVersion = ++draftVersion.current;
+    setText("");
     setSubmitting(true);
     try {
-      if (await onSend(value, model) && draftVersion.current === submittedVersion) {
+      if (!(await onSend(value, model)) && draftVersion.current === submittedVersion) {
         draftVersion.current++;
-        setText("");
+        setText(draft);
       }
     } finally {
       setSubmitting(false);
@@ -48,7 +73,7 @@ export function ChatComposer({ models, defaultPreferenceKey, modelSource, reason
   }
 
   return <div className="chat-composer">
-    <textarea aria-label="向 OpenRead 提问" placeholder="向 OpenRead 提问…" value={text}
+    <textarea ref={textarea} aria-label="向 OpenRead 提问" placeholder="向 OpenRead 提问…" value={text}
       onChange={(event) => { draftVersion.current++; setText(event.currentTarget.value); }} onKeyDown={keyDown} disabled={disabled} rows={2} />
     <div className="chat-composer-tools">
       <label className="chat-model-control">

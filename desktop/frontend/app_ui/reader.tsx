@@ -3,6 +3,7 @@ import { Channel } from "@tauri-apps/api/core";
 import { call, errorMessage } from "./commands";
 import { Confirm } from "./confirm";
 import { ChatSession, type ChatConnection, type ChatThreadSummary, type ChatTextSelection, type ChatCitationTarget, type ExplanationHandoff } from "../agent_ui/chat_ui/ChatSession";
+import type { AnnotationLaunchContext } from "../agent_ui/chat_ui/chatTypes";
 import type { ChatAnnotationMark } from "../agent_ui/chat_ui/chatTypes";
 import type { Theme } from "./settings";
 import type { ChatModelOption, DefaultModels, ModelCatalogState, ModelSource, ReasoningEffort } from "./models";
@@ -21,8 +22,8 @@ type CitationJump = { sourceId: string; pageNumber: number };
 type ExplanationTab = { key: string; initialThread: string | null; threadId: string | null; title: string; autoSend?: ExplanationHandoff };
 type AnnotationOwner = { kind: "explanation" | "annotation"; id: string };
 type AnnotationAnchor =
-  | { kind: "pdf"; selection: PdfSelection; range: Range; label: string; quote: string }
-  | { kind: "chat"; owner: AnnotationOwner; messageId: string; role: "user" | "assistant"; start: number; end: number; label: string; quote: string };
+  | { kind: "pdf"; selection: PdfSelection; range: Range; label: string; quote: string; excerpt: string }
+  | { kind: "chat"; owner: AnnotationOwner; parentThreadId: string; messageId: string; role: "user" | "assistant"; start: number; end: number; label: string; quote: string; excerpt: string };
 type AnnotationSession = { id: string; anchor: AnnotationAnchor; position: AnnotationPosition; open: boolean; zIndex: number; threadId: string | null; title: string; autoSend?: ExplanationHandoff };
 type AnnotationMarkerGroup = { key: string; ids: string[]; number: number; top: number };
 type PendingAnnotationCleanup = { sessionId: string; threadId?: string };
@@ -58,13 +59,6 @@ function annotationTree(sessions: AnnotationSession[], roots: AnnotationSession[
     }
   }
   return sessions.filter((item) => ids.has(item.id));
-}
-
-function annotationDraft(anchor: AnnotationAnchor) {
-  if (anchor.kind === "pdf") {
-    return `请结合以下原文讲解其含义（${anchor.label}）：\n\n“${anchor.quote}”`;
-  }
-  return `请结合以下聊天内容继续讨论（${anchor.label}）：\n\n“${anchor.quote}”`;
 }
 
 export function Reader({ hidden, openSettings, modelSource, defaultModels, defaultReasoningEffort, modelCatalog, reloadModelCatalog, theme }: {
@@ -493,11 +487,15 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
   const createChatAnnotation = useCallback((owner: AnnotationOwner, selection: ChatTextSelection) => {
     if (retiringAnnotationIds.current.has(owner.id)
       || (owner.kind === "explanation" && deletingExplanationKeyRef.current === owner.id)) return;
+    const parentThreadId = owner.kind === "explanation"
+      ? explanationTabs.find((tab) => tab.key === owner.id)?.threadId
+      : annotationSessionsRef.current.find((item) => item.id === owner.id)?.threadId;
+    if (!parentThreadId) return;
     const roleLabel = selection.role === "user" ? "用户消息" : "OpenRead 回复";
     const label = `${owner.kind === "explanation" ? "Explanation" : "批注讨论"} · ${roleLabel}`;
-    createAnnotation({ kind: "chat", owner, messageId: selection.messageId, role: selection.role,
-      start: selection.start, end: selection.end, quote: selection.quote, label }, selection.bounds);
-  }, [createAnnotation]);
+    createAnnotation({ kind: "chat", owner, parentThreadId, messageId: selection.messageId, role: selection.role,
+      start: selection.start, end: selection.end, quote: selection.quote, excerpt: selection.excerpt, label }, selection.bounds);
+  }, [createAnnotation, explanationTabs]);
 
   const chatMarksFor = (owner: AnnotationOwner): ChatAnnotationMark[] => annotations.flatMap((item) => {
     const anchor = item.anchor;
@@ -809,20 +807,22 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
         onClick={() => {
           const selection = pendingTextSelection.selection;
           const label = `${sources.find((source) => source.id === selection.sourceId)?.name ?? "当前 PDF"} · 第 ${selection.pageNumber} 页`;
-          createAnnotation({ kind: "pdf", selection, range: pendingTextSelection.range, quote: selection.text, label }, pendingTextSelection.bounds);
+          createAnnotation({ kind: "pdf", selection, range: pendingTextSelection.range, quote: selection.text, excerpt: pendingTextSelection.excerpt, label }, pendingTextSelection.bounds);
           setPendingTextSelection(undefined);
         }}>
         向 OpenRead 提问
       </button>}
       {chatStarted && chatkitConnection && annotations.map((item, index) => <AnnotationWindow key={item.id} id={item.id}
         number={index + 1} quote={item.anchor.quote} anchorLabel={item.anchor.label} position={item.position} bounds={bodySize} open={item.open}
+        annotationContext={item.anchor.kind === "pdf"
+          ? { kind: "source", source_id: item.anchor.selection.sourceId, page_number: item.anchor.selection.pageNumber, excerpt: item.anchor.excerpt }
+          : { kind: "thread", parent_thread_id: item.anchor.parentThreadId, excerpt: item.anchor.excerpt }}
         zIndex={item.zIndex} onFocus={raiseAnnotation}
         connection={chatkitConnection} models={chatModels} defaultPreferenceKey={defaultModel?.preferenceKey}
         modelSource={modelSource} reasoningEffort={chatReasoningEffort} onReasoningEffortChange={setChatReasoningEffort} theme={theme}
         annotationMarks={chatMarksFor({ kind: "annotation", id: item.id })}
         onCreateAnnotation={(selection) => createChatAnnotation({ kind: "annotation", id: item.id }, selection)}
         onOpenAnnotation={openAnnotation}
-        initialDraft={item.autoSend ? undefined : annotationDraft(item.anchor)}
         autoSend={item.autoSend} onPositionChange={repositionAnnotation} onClose={closeAnnotation}
         onDelete={(id) => { setAnnotationDeleteError(""); setConfirmAnnotationDeletion(id); }}
         onHandoff={handoffAnnotation} onRetryHandoff={handoffAnnotation}

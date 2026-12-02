@@ -16,13 +16,14 @@ use axum::{
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::stream;
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 use super::{
+    annotation::{Context as AnnotationContext, LaunchContext as AnnotationLaunchContext},
     citation::{Citation, CitationTarget},
-    AgentState, AssistantStatus, CompletionEvent, ReasoningEffort,
+    AgentState, AssistantStatus, CompletionEvent, ReasoningEffort, ThreadAgent,
 };
 use super::{
     explanation::{ExplanationOverview, WorkTypeState},
@@ -49,6 +50,7 @@ struct ThreadRecord {
     latest_user_text: Option<String>,
     pending_action: Option<PendingAction>,
     action_replay: Option<ActionReplay>,
+    agent: ThreadAgent,
     work_type: Arc<Mutex<WorkTypeState>>,
     explanation_overview: Arc<Mutex<ExplanationOverview>>,
     request_lock: Arc<AsyncMutex<()>>,
@@ -229,6 +231,7 @@ async fn handle_request(
                 created,
                 user_item,
                 history,
+                thread_agent,
                 work_type_state,
                 overview_state,
                 is_follow_up,
@@ -252,6 +255,10 @@ async fn handle_request(
                         },
                         None => None,
                     };
+                let thread_agent = match resolve_thread_agent(&state, params.get("agent")).await {
+                    Ok(agent) => agent,
+                    Err(error) => return chatkit_error(StatusCode::BAD_REQUEST, &error, origin),
+                };
                 let request_lock = Arc::new(AsyncMutex::new(()));
                 let request_guard = request_lock.clone().lock_owned().await;
                 let Ok(deleted_sessions) = state.deleted_client_sessions.lock() else {
@@ -277,12 +284,17 @@ async fn handle_request(
                     latest_user_text: Some(text.clone()),
                     pending_action: None,
                     action_replay: None,
+                    agent: thread_agent.clone(),
                     work_type: Arc::new(Mutex::new(WorkTypeState::for_message(user_message_id))),
                     explanation_overview: Arc::new(Mutex::new(ExplanationOverview::default())),
                     request_lock,
                 };
                 record.items.push(user_item.clone());
-                let history = model_history(&record.items, &ExplanationOverview::default());
+                let history = thread_model_history(
+                    &record.items,
+                    &ExplanationOverview::default(),
+                    &record.agent,
+                );
                 let created = thread_created(&record);
                 let work_type_state = record.work_type.clone();
                 let overview_state = record.explanation_overview.clone();
@@ -300,12 +312,20 @@ async fn handle_request(
                     Some(created),
                     user_item,
                     history,
+                    thread_agent,
                     work_type_state,
                     overview_state,
                     false,
                     request_guard,
                 )
             } else {
+                if params.get("agent").is_some() {
+                    return chatkit_error(
+                        StatusCode::BAD_REQUEST,
+                        "对话 Agent 必须在创建 thread 时指定。",
+                        origin,
+                    );
+                }
                 let Some(thread_id) = params.get("thread_id").and_then(Value::as_str) else {
                     return chatkit_error(StatusCode::BAD_REQUEST, "找不到当前对话。", origin);
                 };
@@ -376,13 +396,14 @@ async fn handle_request(
                             origin,
                         );
                     };
-                    model_history(&record.items, &overview)
+                    thread_model_history(&record.items, &overview, &record.agent)
                 };
                 (
                     thread_id,
                     None,
                     user_item,
                     history,
+                    record.agent.clone(),
                     record.work_type.clone(),
                     record.explanation_overview.clone(),
                     is_follow_up,
@@ -397,6 +418,7 @@ async fn handle_request(
                 created,
                 history,
                 reasoning_effort,
+                thread_agent,
                 work_type_state,
                 overview_state,
                 is_follow_up,
@@ -709,6 +731,7 @@ fn stream_response(
     created: Option<Value>,
     history: Vec<Value>,
     reasoning_effort: ReasoningEffort,
+    thread_agent: ThreadAgent,
     work_type_state: Arc<Mutex<WorkTypeState>>,
     overview_state: Arc<Mutex<ExplanationOverview>>,
     is_follow_up: bool,
@@ -763,6 +786,7 @@ fn stream_response(
             route_id.clone(),
             history,
             reasoning_effort,
+            thread_agent,
             work_type_state,
             user_message_id.clone(),
             is_follow_up,
@@ -781,6 +805,14 @@ fn stream_response(
             tokio::select! {
                 _ = &mut cancelled => {
                     stop_completion(&mut completion_task).await;
+                    drain_pending_completion_events(
+                        &mut completion_rx,
+                        &mut parts,
+                        &mut current_text,
+                        &mut annotations,
+                        &mut content_index,
+                        &mut content_open,
+                    );
                     clear_action_offer(&stream_state, &thread_id, &user_message_id);
                     save_partial_assistant(
                         &stream_state,
@@ -789,6 +821,7 @@ fn stream_response(
                         &created_at,
                         &parts,
                         &current_text,
+                        &annotations,
                         content_open,
                     );
                     return;
@@ -798,8 +831,11 @@ fn stream_response(
                         if !content_open {
                             let update = content_part_added_event(&assistant_id, content_index);
                             if !send_event(&event_tx, &update).await {
+                                current_text.push_str(&delta);
+                                content_open = true;
                                 stop_completion(&mut completion_task).await;
-                                save_partial_assistant(&stream_state, &thread_id, &assistant_id, &created_at, &parts, &current_text, content_open);
+                                drain_pending_completion_events(&mut completion_rx, &mut parts, &mut current_text, &mut annotations, &mut content_index, &mut content_open);
+                                save_partial_assistant(&stream_state, &thread_id, &assistant_id, &created_at, &parts, &current_text, &annotations, content_open);
                                 return;
                             }
                             content_open = true;
@@ -808,7 +844,8 @@ fn stream_response(
                         let update = content_part_delta_event(&assistant_id, content_index, &delta);
                         if !send_event(&event_tx, &update).await {
                             stop_completion(&mut completion_task).await;
-                            save_partial_assistant(&stream_state, &thread_id, &assistant_id, &created_at, &parts, &current_text, content_open);
+                            drain_pending_completion_events(&mut completion_rx, &mut parts, &mut current_text, &mut annotations, &mut content_index, &mut content_open);
+                            save_partial_assistant(&stream_state, &thread_id, &assistant_id, &created_at, &parts, &current_text, &annotations, content_open);
                             return;
                         }
                     }
@@ -817,38 +854,45 @@ fn stream_response(
                         let effect = activity_effect(&reply_id, segment_id, &kind, &text);
                         if !send_event(&event_tx, &effect).await {
                             stop_completion(&mut completion_task).await;
-                            save_partial_assistant(&stream_state, &thread_id, &assistant_id, &created_at, &parts, &current_text, content_open);
+                            drain_pending_completion_events(&mut completion_rx, &mut parts, &mut current_text, &mut annotations, &mut content_index, &mut content_open);
+                            save_partial_assistant(&stream_state, &thread_id, &assistant_id, &created_at, &parts, &current_text, &annotations, content_open);
                             return;
                         }
                     }
                     Some(CompletionEvent::Status { reply_id, status }) => {
                         if !send_event(&event_tx, &assistant_status_effect(&reply_id, status)).await {
                             stop_completion(&mut completion_task).await;
-                            save_partial_assistant(&stream_state, &thread_id, &assistant_id, &created_at, &parts, &current_text, content_open);
+                            drain_pending_completion_events(&mut completion_rx, &mut parts, &mut current_text, &mut annotations, &mut content_index, &mut content_open);
+                            save_partial_assistant(&stream_state, &thread_id, &assistant_id, &created_at, &parts, &current_text, &annotations, content_open);
                             return;
                         }
                     }
                     Some(CompletionEvent::SectionDone) => {
                         if content_open || !annotations.is_empty() {
-                            let completed_part = output_text_part(&current_text, &annotations);
-                            parts.push(completed_part);
+                            let completed_index = content_index;
+                            let had_open_content = content_open;
+                            let completed_text = std::mem::take(&mut current_text);
+                            let completed_annotations = std::mem::take(&mut annotations);
+                            parts.push(output_text_part(&completed_text, &completed_annotations));
                             save_item(&stream_state, &thread_id, assistant_item_parts(&assistant_id, &thread_id, &created_at, &parts));
-                            if !content_open {
-                                let update = content_part_added_event(&assistant_id, content_index);
+                            content_index += 1;
+                            content_open = false;
+                            if !had_open_content {
+                                let update = content_part_added_event(&assistant_id, completed_index);
                                 if !send_event(&event_tx, &update).await {
                                     stop_completion(&mut completion_task).await;
+                                    drain_pending_completion_events(&mut completion_rx, &mut parts, &mut current_text, &mut annotations, &mut content_index, &mut content_open);
+                                    save_partial_assistant(&stream_state, &thread_id, &assistant_id, &created_at, &parts, &current_text, &annotations, content_open);
                                     return;
                                 }
                             }
-                            let done = content_part_done_event(&assistant_id, content_index, &current_text, &annotations);
+                            let done = content_part_done_event(&assistant_id, completed_index, &completed_text, &completed_annotations);
                             if !send_event(&event_tx, &done).await {
                                 stop_completion(&mut completion_task).await;
+                                drain_pending_completion_events(&mut completion_rx, &mut parts, &mut current_text, &mut annotations, &mut content_index, &mut content_open);
+                                save_partial_assistant(&stream_state, &thread_id, &assistant_id, &created_at, &parts, &current_text, &annotations, content_open);
                                 return;
                             }
-                            content_index += 1;
-                            content_open = false;
-                            current_text.clear();
-                            annotations.clear();
                         }
                     }
                     Some(CompletionEvent::ExplanationOffer { reply_id, decision }) => {
@@ -895,7 +939,7 @@ fn stream_response(
                         let _ = wait_completion(&mut completion_task).await;
                         let _ = send_status_clear(&event_tx, &assistant_id).await;
                         let _ = send_activity_clear(&event_tx, &assistant_id, content_index as u32).await;
-                        if content_open {
+                        if content_open || !annotations.is_empty() {
                             let done = content_part_done_event(&assistant_id, content_index, &current_text, &annotations);
                             let _ = send_event(&event_tx, &done).await;
                             parts.push(output_text_part(&current_text, &annotations));
@@ -948,10 +992,10 @@ fn stream_response(
                             )
                             .await;
                         }
-                        if content_open {
-                            let done = content_part_done_event(&assistant_id, content_index, &current_text, &[]);
+                        if content_open || !annotations.is_empty() {
+                            let done = content_part_done_event(&assistant_id, content_index, &current_text, &annotations);
                             let _ = send_event(&event_tx, &done).await;
-                            parts.push(output_text_part(&current_text, &[]));
+                            parts.push(output_text_part(&current_text, &annotations));
                         }
                         if !parts.is_empty() {
                             let item = assistant_item_parts(&assistant_id, &thread_id, &created_at, &parts);
@@ -965,10 +1009,10 @@ fn stream_response(
                         let _ = wait_completion(&mut completion_task).await;
                         let _ = send_status_clear(&event_tx, &assistant_id).await;
                         let _ = send_activity_clear(&event_tx, &assistant_id, content_index as u32).await;
-                        if content_open {
-                            let done = content_part_done_event(&assistant_id, content_index, &current_text, &[]);
+                        if content_open || !annotations.is_empty() {
+                            let done = content_part_done_event(&assistant_id, content_index, &current_text, &annotations);
                             let _ = send_event(&event_tx, &done).await;
-                            parts.push(output_text_part(&current_text, &[]));
+                            parts.push(output_text_part(&current_text, &annotations));
                         }
                         if !parts.is_empty() {
                             let item = assistant_item_parts(&assistant_id, &thread_id, &created_at, &parts);
@@ -1205,6 +1249,108 @@ fn model_history(items: &[Value], overview: &ExplanationOverview) -> Vec<Value> 
     history
 }
 
+fn thread_model_history(
+    items: &[Value],
+    overview: &ExplanationOverview,
+    agent: &ThreadAgent,
+) -> Vec<Value> {
+    let mut history = model_history(items, overview);
+    if let ThreadAgent::Annotation(context) = agent {
+        super::annotation::augment_initial_input(&mut history, context);
+    }
+    history
+}
+
+async fn resolve_thread_agent(
+    state: &ServerState,
+    value: Option<&Value>,
+) -> Result<ThreadAgent, String> {
+    let Some(value) = value else {
+        return Ok(ThreadAgent::Explanation);
+    };
+    if value.get("type").and_then(Value::as_str) != Some("annotation") {
+        return Err("对话 Agent 类型无效。".into());
+    }
+    let launch = serde_json::from_value::<AnnotationLaunchContext>(
+        value
+            .get("context")
+            .cloned()
+            .ok_or_else(|| "Annotation 上下文无效。".to_string())?,
+    )
+    .map_err(|_| "Annotation 上下文无效。".to_string())?;
+
+    match launch {
+        AnnotationLaunchContext::Source {
+            source_id,
+            page_number,
+            excerpt,
+        } => {
+            if page_number == 0 {
+                return Err("PDF 页码无效。".into());
+            }
+            let id = Uuid::parse_str(&source_id).map_err(|_| "Source ID 无效。".to_string())?;
+            let workspace = state.app.state::<crate::source::Workspace>();
+            let source_name = workspace.source_name(id)?;
+            let overview = workspace.overview(id)?;
+            let bridge = state.app.state::<crate::source::pdf::ParserBridge>();
+            let document =
+                crate::source::pdf::read_document(&bridge, &workspace, &source_id).await?;
+            if page_number > document.page_count {
+                return Err("PDF 页码超出范围。".into());
+            }
+            Ok(ThreadAgent::Annotation(AnnotationContext::source(
+                source_id,
+                source_name,
+                page_number,
+                overview,
+                excerpt,
+            )))
+        }
+        AnnotationLaunchContext::Thread {
+            parent_thread_id,
+            excerpt,
+        } => {
+            if parent_thread_id.trim().is_empty() {
+                return Err("批注来源 thread 无效。".into());
+            }
+            let transcript = {
+                let threads = state
+                    .threads
+                    .lock()
+                    .map_err(|_| "聊天状态暂不可用。".to_string())?;
+                let parent = threads
+                    .get(&parent_thread_id)
+                    .ok_or_else(|| "批注来源 thread 已不存在。".to_string())?;
+                thread_transcript(&parent.items)
+            };
+            Ok(ThreadAgent::Annotation(AnnotationContext::thread(
+                transcript, excerpt,
+            )))
+        }
+    }
+}
+
+fn thread_transcript(items: &[Value]) -> String {
+    items
+        .iter()
+        .filter_map(|item| {
+            let role = match item.get("type")?.as_str()? {
+                "user_message" => "用户",
+                "assistant_message" => "OpenRead",
+                _ => return None,
+            };
+            let content = item
+                .get("content")?
+                .as_array()?
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<String>();
+            (!content.is_empty()).then(|| format!("{role}：{content}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 fn thread_created(thread: &ThreadRecord) -> Value {
     json!({"type": "thread.created", "thread": thread_value(thread)})
 }
@@ -1322,6 +1468,7 @@ fn save_partial_assistant(
     created_at: &str,
     completed_parts: &[Value],
     current_text: &str,
+    annotations: &[Value],
     content_open: bool,
 ) {
     if let Some(item) = partial_assistant_item(
@@ -1330,6 +1477,7 @@ fn save_partial_assistant(
         created_at,
         completed_parts,
         current_text,
+        annotations,
         content_open,
     ) {
         save_item(state, thread_id, item);
@@ -1342,13 +1490,41 @@ fn partial_assistant_item(
     created_at: &str,
     completed_parts: &[Value],
     current_text: &str,
+    annotations: &[Value],
     content_open: bool,
 ) -> Option<Value> {
     let mut parts = completed_parts.to_vec();
-    if content_open {
-        parts.push(output_text_part(current_text, &[]));
+    if content_open || !annotations.is_empty() {
+        parts.push(output_text_part(current_text, annotations));
     }
     (!parts.is_empty()).then(|| assistant_item_parts(id, thread_id, created_at, &parts))
+}
+
+fn drain_pending_completion_events(
+    receiver: &mut mpsc::UnboundedReceiver<CompletionEvent>,
+    parts: &mut Vec<Value>,
+    current_text: &mut String,
+    annotations: &mut Vec<Value>,
+    content_index: &mut usize,
+    content_open: &mut bool,
+) {
+    while let Ok(event) = receiver.try_recv() {
+        match event {
+            CompletionEvent::Delta(delta) => {
+                current_text.push_str(&delta);
+                *content_open = true;
+            }
+            CompletionEvent::Citation(citation) => annotations.push(chatkit_citation(citation)),
+            CompletionEvent::SectionDone if *content_open || !annotations.is_empty() => {
+                parts.push(output_text_part(current_text, annotations));
+                current_text.clear();
+                annotations.clear();
+                *content_index += 1;
+                *content_open = false;
+            }
+            _ => {}
+        }
+    }
 }
 
 fn thread_title(input: &str) -> String {

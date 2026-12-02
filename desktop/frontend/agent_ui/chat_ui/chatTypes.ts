@@ -4,6 +4,9 @@ import type { Theme } from "../../app_ui/settings";
 export type ChatConnection = { url: string; token: string };
 export type ChatThreadSummary = { id: string; title: string | null };
 export type ExplanationHandoff = { text: string; model: string };
+export type AnnotationLaunchContext =
+  | { kind: "source"; source_id: string; page_number: number; excerpt: string }
+  | { kind: "thread"; parent_thread_id: string; excerpt: string };
 export type ChatCitationTarget =
   | { type: "entity"; id: string; title?: string; description?: string; data?: Record<string, unknown> }
   | { type: "url"; url: string; title?: string };
@@ -23,6 +26,7 @@ export type ChatTextSelection = {
   start: number;
   end: number;
   quote: string;
+  excerpt: string;
   bounds: { left: number; top: number; right: number; bottom: number };
 };
 export type ChatAnnotationMark = {
@@ -45,7 +49,7 @@ export type ChatSessionProps = {
   tabKey: string;
   initialThread: string | null;
   autoSend?: ExplanationHandoff;
-  initialDraft?: string;
+  annotationContext?: AnnotationLaunchContext;
   annotationMarks?: ChatAnnotationMark[];
   onCitationClick: (target: ChatCitationTarget) => void;
   onCreateAnnotation: (selection: ChatTextSelection) => void;

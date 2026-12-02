@@ -89,11 +89,11 @@ pub struct SourceCitation {
 pub fn shared_registry() -> ToolRegistry {
     ToolRegistry::new(vec![
         ToolDefinition {
-            schema: json!({"type":"function","name":"list_sources","description":"列出已初始化、当前可供 Explanation 使用的 Source 及页数。每条新消息的第一轮必须调用。未初始化的 Source 不会出现在结果中。","parameters":{"type":"object","properties":{},"additionalProperties":false}}),
+            schema: json!({"type":"function","name":"list_sources","description":"列出已初始化且当前可供 Agent 使用的 Source 及页数。未初始化的 Source 不会出现在结果中。","parameters":{"type":"object","properties":{},"additionalProperties":false}}),
             handler: list_sources,
         },
         ToolDefinition {
-            schema: json!({"type":"function","name":"get_overview","description":"读取所选的一个或多个已初始化 Source 的 Markdown 概览。传空列表表示当前没有相关材料。每条新消息的第二轮必须调用。","parameters":{"type":"object","properties":{"source_ids":{"type":"array","items":{"type":"string"}}},"required":["source_ids"],"additionalProperties":false}}),
+            schema: json!({"type":"function","name":"get_overview","description":"读取所选的一个或多个已初始化 Source 的 Markdown 概览。传空列表表示当前没有相关材料。","parameters":{"type":"object","properties":{"source_ids":{"type":"array","items":{"type":"string"}}},"required":["source_ids"],"additionalProperties":false}}),
             handler: get_overview,
         },
         ToolDefinition {
@@ -189,7 +189,7 @@ fn read_source<'a>(
             Uuid::parse_str(&args.source_id).map_err(|_| "Source ID 无效。".to_string())?;
         let workspace = app.state::<Workspace>();
         if workspace.overview(source_id)?.is_none() {
-            return Err("Source 尚未初始化，当前不可供 Explanation 读取。".into());
+            return Err("Source 尚未初始化，当前不可供 Agent 读取。".into());
         }
         let (start, end) = source::pdf::page_range(
             &json!({"page_start":args.page_start,"page_end":args.page_end}),

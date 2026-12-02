@@ -2,7 +2,7 @@
 
 OpenRead 是面向多学科阅读任务的 Windows 桌面阅读器。用户在一个工作区管理原文，通过模型辅助阅读，并把阅读中形成的讲解、讨论和批注与原文关联起来。
 
-阅读工作区有三个产品模块。**Source** 是只读原文。**Explanation** 是围绕材料展开的主对话，产品目标还包括可保存和切换版本的讲解文档。**Annotation** 从原文、讲解或已有讨论中的位置打开局部对话，目标是把讨论整理为可追溯的便签。当前已实现 PDF 阅读、Source 初始化、Explanation 主对话，以及可从 PDF 和聊天消息选中文字打开的临时 Annotation 浮窗；Annotation Agent、便签和持久化尚未实现。
+阅读工作区有三个产品模块。**Source** 是只读原文。**Explanation** 是围绕材料展开的主对话，产品目标还包括可保存和切换版本的讲解文档。**Annotation** 从原文、讲解或已有讨论中的位置打开局部对话，目标是把讨论整理为可追溯的便签。当前已实现 PDF 阅读、Source 初始化、Explanation 主对话，以及使用独立 Annotation Agent 的运行期批注对话；便签整理和跨运行期持久化尚未实现。
 
 ## 文档导航
 
@@ -32,7 +32,7 @@ ACR（Annotation Co-Reading）是 OpenRead 计划提供的开放阅读档案格�
 | PDF Source | 已实现 PDF 导入、阅读、按页文字解析和页面图像。Markdown 标题、章节及图片源锚点解析已实现，Markdown 文件导入和阅读尚未实现。 |
 | Source 初始化 | 已实现 PDF 分段概览。使用页面文字和图像请求模型，最终概览还包括供 Explanation 参考的逻辑分段建议。概览保存在前后端内存中，不持久化。 |
 | Explanation | 已实现五类 work_type、开放 skill 按需获取、固定启动工具顺序、计划核对、双阶段输出控制、按需搜索、可点击引用、线程内摘要压缩和运行期多 thread 标签。标签可删除，切换标签时其他会话继续生成。讲解文档版本及跨会话保存尚未实现。 |
-| Annotation | PDF Source 或 OpenRead 聊天消息中的文字选区可打开跨双栏的可拖动、可缩放原生浮窗；收起后锚点保留淡标记，PDF 标记在左侧轨道显示，聊天标记显示在消息旁。邻近标记合并成数量气泡并可从列表恢复会话；确认删除会移除标记和运行期 thread。此 UI 临时复用 Explanation 后端。Annotation Agent、便签、附件和持久化尚未实现。 |
+| Annotation | PDF Source 或 OpenRead 聊天消息中的文字选区可打开跨双栏的可拖动、可缩放原生浮窗；收起后锚点保留淡标记，PDF 标记靠 Source 左边界显示，聊天标记位于对应消息行左侧。邻近标记合并成数量气泡并可从列表恢复会话；确认删除会移除标记和运行期 thread。Annotation Agent 以 auto 工具选择处理首轮上下文和后续对话；便签、附件和跨运行期持久化尚未实现。 |
 | 模型和账号 | 支持恢复 ChatGPT 登录和上次的账号模型列表，启动时刷新目录。API 服务商模型来自本机配置。Explanation 的 ChatGPT 连接失败时可持续重连，用户可终止回复。Windows 安装环境中的登录、授权和真实模型请求仍待验收。 |
 | ACR 与其他格式 | ACR 读写和 PDF 以外的文件导入尚未实现。TXT、EPUB、DOC/DOCX、PPT/PPTX 为产品目标。 |
 | Windows 安装包 | 2026-12-02 已从当前工作区生成 0.1.0 x64 未签名 NSIS 本地包；尚未安装验收，也不代表真实登录、额度授权或模型请求已验收。 |
@@ -49,7 +49,7 @@ desktop/
     app_ui/                          欢迎页、设置、阅读台和页面状态
     agent_ui/
       chat_ui/                       原生共用聊天、消息、输入和模型选择
-      annotation_ui/                 PDF/聊天选区 Annotation 浮窗，聊天暂复用 Explanation
+      annotation_ui/                 PDF/聊天选区 Annotation 浮窗，消息渲染复用 chat_ui
     source_ui/                       通用 Source 概览视图
     source/
       PDF/                            PDF 阅读、文本选区和区域截图接口
@@ -64,7 +64,7 @@ desktop/
       skill/                          多 Agent 共用的开放 skills
         explanation/                  Explanation 专属工作流指引
       explanation/                    Explanation 入口、基础提示词和独立 loop
-      annotation/                     Annotation Agent 目标；未来 loop 独立放在此处
+      annotation/                     Annotation 首轮上下文、短 prompt 与独立 auto-tool loop
       chatkit.rs                      本机 ChatKit 协议与运行期线程
       citation.rs                     流式引用标记解析和正文位置计算
     source/                           导入原件、格式解析和稳定锚点
@@ -106,7 +106,7 @@ flowchart TD
     G -->|服务商内建工具结果、进度和引用| H
 ```
 
-这套请求与响应边界已由 Source 初始化和 Explanation 使用。完整请求字段、事件、取消与不透明续传上下文约定见[模型 README](desktop/backend/agent/model/README.md)。
+这套请求与响应边界由 Source 初始化、Explanation 和 Annotation 使用。完整请求字段、事件、取消与不透明续传上下文约定见[模型 README](desktop/backend/agent/model/README.md)。
 
 ## Agent 双阶段显示公约
 
@@ -136,7 +136,7 @@ flowchart TD
 
 阶段 1 的可见内容是模型公开输出的过程文字、搜索进度和实际工具状态，不包括隐藏推理或服务商不透明上下文。阶段 2 的 `Delta` 写入同一条助手消息。需要下一片段资料时先完成当前片段，再回阶段 1。取消或错误时清理临时显示，保留已输出正文和已完成引用。
 
-目前 Explanation loop 实现这套显示约定，前端由 OpenRead 原生 Chat UI 呈现本机 HTTP/SSE 事件。未来 Annotation Agent 可使用共用 `CompletionEvent`，并自行定义 Agent loop。Source 初始化不是对话 Agent，使用独立进度与结果接口。阶段事件、调用入口和引用解析的职责见 [Agent README](desktop/backend/agent/README.md)。
+Explanation 和 Annotation loop 都实现这套显示约定，前端由 OpenRead 原生 Chat UI 呈现本机 HTTP/SSE 事件。两个 Agent 各自管理工具和上下文；Source 初始化不是对话 Agent，继续使用独立进度与结果接口。阶段事件、调用入口和引用解析的职责见 [Agent README](desktop/backend/agent/README.md)。
 
 ## Source 初始化
 
@@ -154,7 +154,7 @@ Explanation 是围绕当前 Source 的主对话 Agent。它可以回答独立知
 
 Annotation 的目标入口包括选中文字或完整公式、PDF 页面及页面区域。它与锚点分开管理浮窗屏幕位置，允许关闭后恢复讨论、从回复继续追问，并把完整讨论整理为 `comment` 或 `question` 便签。用户无需事先选择便签类型。便签需要关联回完整讨论，ACR 也要保存锚点和关系。
 
-当前前端支持从 PDF Source、Explanation 消息和 Annotation 消息选择文字后打开 Annotation 浮窗。浮窗可以跨 Source/Explanation 两栏移动、从四边和角缩放；收起后锚点保留淡标记，PDF 锚点在左侧轨道显示，聊天锚点显示在原消息旁。相邻标记会合并为数量气泡，点开后可从讨论列表恢复对应会话；单条仍显示“1”。确认删除会移除锚点及对应运行期 thread，删除父批注也会清理其嵌套批注。会话仅存在当前运行期，聊天临时路由到 Explanation Agent。便签整理、独立 Annotation Agent、附件和持久化仍未实现。后端规划见[Annotation Agent README](desktop/backend/agent/annotation/README.md)，前端实现与边界见 [Annotation UI README](desktop/frontend/agent_ui/annotation_ui/README.md)。
+当前前端支持从 PDF Source、Explanation 消息和 Annotation 消息选择文字后打开 Annotation 浮窗。浮窗可以跨 Source/Explanation 两栏移动、从四边和角缩放；收起后锚点保留淡标记，PDF 标记贴近 Source 左侧边界，聊天标记落在对应消息行左侧；邻近标记按实际位置合并成数量气泡。Annotation 首条模型输入包含选区附近最多各 150 个字符及用户问题，Source 锚点会把概览加入 instructions，聊天锚点会快照父 thread 的公开对话；这些上下文不显示在用户消息气泡中。后续消息只提交用户输入。会话仅存在当前运行期；便签整理、附件和持久化仍未实现。后端行为见[Annotation Agent README](desktop/backend/agent/annotation/README.md)，前端边界见 [Annotation UI README](desktop/frontend/agent_ui/annotation_ui/README.md)。
 
 ## Windows 构建与发布
 

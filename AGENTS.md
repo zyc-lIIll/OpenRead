@@ -38,7 +38,7 @@ OpenRead 是面向多学科阅读任务的 Windows 桌面应用。前端负责�
 | `desktop/backend/source/` | 导入原件、格式解析和稳定锚点 |
 | `desktop/backend/agent/model/` | 统一请求、服务商协议转换和流式响应归一 |
 | `desktop/backend/agent/initial/` | Source 概览初始化流水线 |
-| `desktop/backend/agent/explanation/`、`annotation/` | 各自的对话 Agent loop 和工作流。Annotation Agent 尚未实现 |
+| `desktop/backend/agent/explanation/`、`annotation/` | 各自的对话 Agent loop 和工作流；Annotation 通过 ChatKit thread 创建参数启动 |
 | `desktop/backend/agent/tool/`、`skill/` | 根目录保存各 Agent 共用工具和 skill；Agent 专属内容分别放入 `tool/<agent>/` 和 `skill/<agent>/` |
 | `desktop/backend/agent/tool/markdown.rs` | 按编译期白名单读取内置 Markdown 指引，不接收任意文件路径 |
 | `desktop/backend/agent/mod.rs`、`chatkit.rs`、`citation.rs` | 共用路由与显示事件、本机 ChatKit 服务、流式引用解析 |
@@ -52,7 +52,7 @@ Source 的职责分布在后端导入解析、前端阅读呈现、Agent 上下�
 - `desktop/backend/agent/model/README.md` 定义统一请求与响应。Source 初始化和对话 Agent 构造 OpenRead 请求，模型层按不透明路由 ID 选择适配器、解析响应流；Agent 管理业务循环并执行本机函数。
 - `desktop/backend/agent/README.md` 定义对话 Agent 共用显示事件。新回复从阶段 1 开始，取材期间通过 `Activity` 临时显示可见过程文字和实际工具状态；阶段 2 清理当前片段播报，并以 `Delta` 流式写入同一条助手消息。阶段 2 可以正常结束、续写当前片段，或完成当前片段后回阶段 1 取材。
 - 各 Agent 自己负责循环、工具白名单、上下文策略、阶段控制、取消和错误处理。Explanation 的 `select_work_type`、`organize_output`、`continue_collection`、`finish_explanation`、`organize_plan`、`update_plan` 与 `overview_explanation` 都是 Explanation 专用行为；work_type 和单份 Explanation 概览保存在当前 ChatKit thread 中。Annotation 遵循共用显示约定，但有自己的循环和业务规则。
-- `agent/tool/` 和 `agent/skill/` 根目录只放共用实现或内容；专属项放在对应 Agent 子目录。新建 Annotation 时，在 `agent/annotation/` 独立实现 loop，在 `agent/tool/annotation/` 与 `agent/skill/annotation/` 放专属工具和长指引。
+- `agent/tool/` 和 `agent/skill/` 根目录只放共用实现或内容；专属项放在对应 Agent 子目录。当前 Annotation 在 `agent/annotation/` 独立实现 loop，复用共用工具与短 prompt；以后确有专属工具或长指引时再放到 `agent/tool/annotation/`、`agent/skill/annotation/`。
 - 各对话 Agent 按 `model/README.md` 构造统一模型请求并消费归一化响应，按 `agent/README.md` 使用共用双阶段显示事件；每个 Agent 自己决定工具、阶段及回复何时结束。
 - `CompletionEvent` 是对话 Agent 共用的显示接口。`Activity` 用于临时播报；正文、引用、片段完成、用户操作、完成和错误使用各自事件。本机 ChatKit 兼容 HTTP/SSE 层负责传递事件；OpenRead 的 `chat_ui/` 负责原生呈现。
 - `agent/citation.rs` 处理跨 chunk 引用标记、校验目标和正文位置。它不负责 Agent loop。
@@ -88,5 +88,5 @@ Source 的职责分布在后端导入解析、前端阅读呈现、Agent 上下�
 
 - 已实现 Windows/Tauri 应用框架、欢迎页与设置、PDF 导入阅读和按页解析、Markdown 标题/章节/图片锚点解析、概览与聊天 Markdown/KaTeX 渲染、本机 ChatKit 兼容传输、本机授权及 API 服务商配置。
 - 已实现 PDF Source 初始化和 Explanation 五类 work_type。Explanation 有自己的双阶段 Agent loop、每条消息的 required 启动轮次、source/review 计划核对、隐藏的 thread 概览压缩、开放 skill 工具、ChatGPT 路由搜索和 PDF 页引用。未初始化 Source 对模型隐藏。对话 Agent 共用显示事件和引用解析。
-- 当前只有 PDF 可导入阅读。Markdown 文件阅读、其他文件格式、Annotation Agent、Explanation 文档版本、会话持久化、ACR 读写和本地 OCR 尚未实现。Annotation 前端支持 PDF 与 OpenRead 聊天消息文字选区、可拖动/缩放的原生浮窗、收起锚点和邻近标记聚合；聊天临时复用 Explanation 服务，会话只在本次运行期存在。
+- 当前只有 PDF 可导入阅读。Markdown 文件阅读、其他文件格式、便签整理、Explanation 文档版本、会话持久化、ACR 读写和本地 OCR 尚未实现。Annotation 前端支持 PDF 与 OpenRead 聊天消息文字选区、可拖动/缩放的原生浮窗、收起锚点和邻近标记聚合；后端使用独立的 auto 工具对话 loop，并把来源概览或父 thread 以及选区附近文字放入隐藏模型上下文，会话只在本次运行期存在。
 - API Key 路由目前没有通用搜索实现。真实账号授权、模型请求和 Windows 安装包的当前验收状态以根 README 中的状态表和对应模块 README 为准。
