@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     convert::Infallible,
     net::TcpListener as StdTcpListener,
     sync::{Arc, Mutex},
@@ -36,10 +36,12 @@ struct ServerState {
     app: AppHandle,
     agent: AgentState,
     threads: Arc<Mutex<HashMap<String, ThreadRecord>>>,
+    deleted_client_sessions: Arc<Mutex<HashSet<String>>>,
 }
 
 struct ThreadRecord {
     id: String,
+    client_session_id: Option<String>,
     created_at: String,
     title: Option<String>,
     items: Vec<Value>,
@@ -96,6 +98,7 @@ pub(super) fn start(listener: StdTcpListener, app: AppHandle, agent: AgentState)
         app,
         agent,
         threads: Arc::default(),
+        deleted_client_sessions: Arc::default(),
     };
     tauri::async_runtime::spawn(async move {
         let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
@@ -235,10 +238,38 @@ async fn handle_request(
                 let created_at = Utc::now().to_rfc3339();
                 let user_item = user_message(&id, &text, route_id);
                 let user_message_id = user_item["id"].as_str().unwrap_or_default().to_string();
+                let client_session_id =
+                    match params.get("client_session_id").and_then(Value::as_str) {
+                        Some(id) => match Uuid::parse_str(id) {
+                            Ok(id) => Some(id.to_string()),
+                            Err(_) => {
+                                return chatkit_error(
+                                    StatusCode::BAD_REQUEST,
+                                    "聊天会话标识无效。",
+                                    origin,
+                                );
+                            }
+                        },
+                        None => None,
+                    };
                 let request_lock = Arc::new(AsyncMutex::new(()));
                 let request_guard = request_lock.clone().lock_owned().await;
+                let Ok(deleted_sessions) = state.deleted_client_sessions.lock() else {
+                    return chatkit_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "聊天状态暂不可用。",
+                        origin,
+                    );
+                };
+                if client_session_id
+                    .as_ref()
+                    .is_some_and(|id| deleted_sessions.contains(id))
+                {
+                    return chatkit_error(StatusCode::GONE, "批注会话已关闭。", origin);
+                }
                 let mut record = ThreadRecord {
                     id: id.clone(),
+                    client_session_id,
                     created_at,
                     title: Some(thread_title(&text)),
                     items: Vec::new(),
@@ -263,6 +294,7 @@ async fn handle_request(
                     );
                 };
                 threads.insert(id.clone(), record);
+                drop(deleted_sessions);
                 (
                     id,
                     Some(created),
@@ -445,23 +477,65 @@ async fn handle_request(
             )
         }
         "threads.delete" => {
-            let Some(id) = request.pointer("/params/thread_id").and_then(Value::as_str) else {
+            let client_session_id = match request
+                .pointer("/params/client_session_id")
+                .and_then(Value::as_str)
+            {
+                Some(id) => match Uuid::parse_str(id) {
+                    Ok(id) => Some(id.to_string()),
+                    Err(_) => {
+                        return response(
+                            StatusCode::BAD_REQUEST,
+                            "application/json",
+                            "{}",
+                            Some(origin),
+                        );
+                    }
+                },
+                None => None,
+            };
+            let thread_id = request.pointer("/params/thread_id").and_then(Value::as_str);
+            if client_session_id.is_none() && thread_id.is_none() {
                 return response(
                     StatusCode::BAD_REQUEST,
                     "application/json",
                     "{}",
                     Some(origin),
                 );
-            };
-            let Ok(mut threads) = state.threads.lock() else {
-                return response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "application/json",
-                    "{}",
-                    Some(origin),
-                );
-            };
-            threads.remove(id);
+            }
+            if let Some(client_session_id) = client_session_id.as_deref() {
+                let Ok(mut deleted_sessions) = state.deleted_client_sessions.lock() else {
+                    return response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "application/json",
+                        "{}",
+                        Some(origin),
+                    );
+                };
+                deleted_sessions.insert(client_session_id.to_owned());
+                let Ok(mut threads) = state.threads.lock() else {
+                    return response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "application/json",
+                        "{}",
+                        Some(origin),
+                    );
+                };
+                threads.retain(|id, thread| {
+                    thread.client_session_id.as_deref() != Some(client_session_id)
+                        && Some(id.as_str()) != thread_id
+                });
+            } else if let Some(thread_id) = thread_id {
+                let Ok(mut threads) = state.threads.lock() else {
+                    return response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "application/json",
+                        "{}",
+                        Some(origin),
+                    );
+                };
+                threads.remove(thread_id);
+            }
             response_json(StatusCode::OK, &json!({}), Some(origin))
         }
         _ => chatkit_error(

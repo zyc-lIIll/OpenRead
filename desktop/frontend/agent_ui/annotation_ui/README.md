@@ -1,15 +1,13 @@
 # Annotation UI
 
-`agent_ui/annotation_ui/` owns the floating-window shell for a Source annotation. It does not render chat messages: `AnnotationWindow.tsx` composes the shared [`../chat_ui/`](../chat_ui/README.md) `ChatKitChat` component and owns the annotation-specific quote header, drag/resize behavior, and collapse control.
+`agent_ui/annotation_ui/` owns only the floating annotation window: quote header, drag/resize handles, collapse, and delete controls. `AnnotationWindow.tsx` composes the shared OpenRead chat component from [`../chat_ui/`](../chat_ui/README.md); it does not render messages or the composer itself.
 
-## Current interface
+## Interface and behavior
 
-`AnnotationWindow` receives the PDF selection anchor, window position and bounds, ChatKit connection/model settings, and callbacks for close, move/resize, thread changes, citations, and handoff. Reader owns annotation sessions and the numbered markers in its empty left gutter. ChatKit remains mounted while the window is collapsed so the same conversation can be reopened.
+Reader owns annotation sessions, anchors, and lifecycle. It opens the window from a PDF selection or selected text in an Explanation/Annotation message, and passes the quoted text, label, bounds, chat connection, model settings, and callbacks. The window can move and resize across the Source and Explanation panes. A collapsed session stays mounted so generation continues and its anchor remains available for reopening.
 
-The current entry is PDF Source text selection only. Its small “向 OpenRead 提问” action is created by the PDF viewer callback; the window can move and resize across the Source and Explanation workspace. The marker is visible only while the anchor is in the active PDF's visible page area. Session, screen position, and marker state are in memory and are cleared when the app exits or the source is removed.
+PDF annotations leave a subtle mark on the original selection and a numbered marker in the left gutter while the anchor is visible in the active PDF. Nearby marks merge into a count marker and discussion list; a single annotation still displays `1`. Chat-message annotations place the marker beside the selected message text and group nearby selections within the same message. Confirmed deletion removes that annotation and its nested chat annotations; Source removal removes its PDF annotations. Cleanup failures remain retryable. All session, message, anchor, and window-position data is runtime-only.
 
-## Current limits
+`AnnotationWindow` receives a generic PDF or chat-message anchor indirectly through Reader-provided quote/label props. Its shared `ChatSession` handles messages, model selection, generation, cancellation, citations, and nested text selection. The current annotation chat routes to the existing Explanation backend; a dedicated Annotation Agent, note extraction, attachments, and persistence are not implemented.
 
-There is no Annotation Agent/backend, note extraction or `comment` / `question` persistence. The floating chat currently routes through the existing ChatKit connection, which invokes the Explanation backend. ChatKit is an iframe and currently exposes no selected-message text callback, so exact text selection inside Explanation or Annotation replies is not wired. Other source formats, page/image selection, and attachments are not implemented.
-
-The PDF viewer provides the selection anchor contract in [`../../source/PDF/README.md`](../../source/PDF/README.md). Shared ChatKit behavior and the current Explanation service route are documented in [`../chat_ui/README.md`](../chat_ui/README.md) and the backend [`agent/chatkit.rs` module](../../../backend/agent/README.md).
+PDF selection details are in [`../../source/PDF/README.md`](../../source/PDF/README.md). Chat-message selection and rendering are described in [`../chat_ui/README.md`](../chat_ui/README.md); the local thread protocol and Explanation route are documented in the backend [`agent README`](../../../backend/agent/README.md).

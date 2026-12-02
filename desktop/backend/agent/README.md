@@ -9,7 +9,7 @@
 | `model/` | 将 OpenRead 统一请求转换为服务商请求，解码流并返回统一事件和结果 | Source 初始化、Explanation |
 | `tool/` | 根目录提供共用注册与 Source 工具；各 Agent 子目录提供专属工具 | Explanation；未来 Annotation 可组合需要的工具 |
 | `skill/` | 根目录保存共用阅读视角，Agent 子目录保存专属 Markdown 指引 | Explanation；未来 Annotation 可添加自己的指引 |
-| `CompletionEvent` | 将临时 Activity、正式正文、引用、片段完成、用户操作、完成和错误传给 ChatKit | 当前 Explanation |
+| `CompletionEvent` | 将临时 Activity、正式正文、引用、片段完成、用户操作、完成和错误传给本机 ChatKit 兼容传输，再由 OpenRead Chat UI 原生呈现 | 当前 Explanation |
 | `citation.rs` | 缓冲跨 chunk 引用标记，检查引用目标，计算正文位置 | 当前 Explanation |
 | `chatkit.rs` | 本机 ChatKit 协议、运行期线程及列表、Explanation 概览压缩、事件转发、消息组装和引用注释 | 当前阅读台多标签主对话 |
 
@@ -56,7 +56,7 @@ agent/
 
 正式输出开始前，Agent 清理当前片段的 Activity。Agent 可以为多个片段反复切换阶段。取消或错误时清理临时播报，保留已完成正文和引用。供应商的隐藏推理及不透明续传数据不作为 Activity。
 
-`CompletionEvent` 定义在 `agent/mod.rs`，ChatKit 在 `chatkit.rs` 转为前端事件；Chat UI 负责显示。Agent 决定事件何时发出，UI 不推断业务阶段。
+`CompletionEvent` 定义在 `agent/mod.rs`，`chatkit.rs` 将其转为本机 HTTP/SSE 事件；前端 `agent_ui/chat_ui/` 在 WebView 内用 React 原生呈现。Agent 决定事件何时发出，UI 不推断业务阶段。这里的 ChatKit 是本机兼容传输协议名，不表示前端使用 ChatKit SDK、iframe 或 CDN。
 
 ## 统一模型请求与响应
 
@@ -67,8 +67,8 @@ agent/
 ## 调用位置
 
 - Source 初始化从 `initial/mod.rs` 构造统一请求，使用 `model/`，通过独立接口报告进度和概览结果。
-- ChatKit 主对话在 `chatkit.rs` 调用 Explanation 入口，并在内存中维护每个 thread 的消息和单份 Explanation 概览；`threads.list` 只返回标签所需的 thread 元数据，`threads.delete` 删除运行期 thread 记录。新建建议确认按 `offer_id` 缓存并重放结果，避免客户端重试重复结束 loop；前端也会对重复交接事件去重。同一 thread 的生成请求串行执行，等前一条助手消息保存后再构造下一条模型历史，避免并发回复移动摘要截断点。概览候选只有在对应完整助手消息保存后才提交；取消或失败会保留旧概览。模型输入用概览替代其覆盖的旧消息，并保留其后的未概括消息；界面仍使用完整线程记录。`explanation/agent_loop.rs` 管理 Explanation 的工具轮次、阶段和上下文；共用工具来自 `tool/`，正文引用交由 `citation.rs` 解析。
-- 前端 `agent_ui/chat_ui/` 接收 ChatKit 输出并呈现 Activity、正文、引用和用户确认操作。当前 Annotation 尚未接入这些组件。
+- ChatKit 主对话在 `chatkit.rs` 调用 Explanation 入口，并在内存中维护每个 thread 的消息和单份 Explanation 概览；`threads.list` 只返回标签所需的 thread 元数据，`threads.delete` 删除运行期 thread 记录。新建 thread 可带前端 tab UUID，会话 thread 记录据此关联；Annotation 通过此标识清理当前 tab 的 thread，即使刚创建的 thread ID 尚未由 SSE 返回。删除同时记录关闭的 tab UUID，在同一锁序下拒绝迟到的新 thread 创建。新建建议确认按 `offer_id` 缓存并重放结果，避免客户端重试重复结束 loop；前端按 `offer_id` 忽略重复提示和结果，并阻止同一组件的并发确认请求。同一 thread 的生成请求串行执行，等前一条助手消息保存后再构造下一条模型历史，避免并发回复移动摘要截断点。概览候选只有在对应完整助手消息保存后才提交；取消或失败会保留旧概览。模型输入用概览替代其覆盖的旧消息，并保留其后的未概括消息；界面仍使用完整线程记录。`explanation/agent_loop.rs` 管理 Explanation 的工具轮次、阶段和上下文；共用工具来自 `tool/`，正文引用交由 `citation.rs` 解析。
+- 前端 `agent_ui/chat_ui/` 消费本机 ChatKit 兼容 SSE 并呈现 Activity、Markdown/KaTeX 正文、引用和用户确认操作。Explanation 主对话与 Annotation UI 共用 `ChatSession`；Annotation 当前也路由到 Explanation 后端，独立 Annotation Agent 尚未接入。
 
 Explanation 专属阶段流程和实现示例见 [Explanation README](explanation/README.md)。Source 初始化的分段、图像回退与取消见 [initial README](initial/README.md)。
 
@@ -94,4 +94,4 @@ Explanation 专属阶段流程和实现示例见 [Explanation README](explanatio
 
 ## 当前状态
 
-已实现 ChatKit 本机服务、模型统一请求与两种适配器、Source 初始化、共用工具注册、Explanation loop、共用显示事件和流式引用解析。只有 Explanation 当前接入对话显示公约。Annotation loop、会话持久化、Explanation 版本文档和 ACR 读写尚未实现。Windows 安装包、真实账号授权和模型请求按根 README 中的验收状态记录。
+已实现本机 ChatKit 兼容服务、模型统一请求与两种适配器、Source 初始化、共用工具注册、Explanation loop、共用显示事件和流式引用解析。前端用本机 React 组件呈现对话，不使用 ChatKit 前端 SDK 或 iframe。只有 Explanation 当前接入对话显示公约。Annotation loop、会话持久化、Explanation 版本文档和 ACR 读写尚未实现。Windows 安装包、真实账号授权和模型请求按根 README 中的验收状态记录。

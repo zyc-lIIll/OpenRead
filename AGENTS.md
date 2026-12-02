@@ -7,7 +7,7 @@
 - 检查工作区改动。保留用户及其他施工者的变更，避免覆盖或清理无关文件。
 - `Plan.md` 已移除，不要恢复或依赖它记录进度。
 
-根 README 和模块 README 将现状、产品目标及草案分别标注。没有明确任务时，不把未实现格式、OCR、ACR 或 Annotation 功能顺手加入当前范围。
+根 README 和模块 README 将现状、产品目标及草案分别标注。没有明确任务时，不把未实现格式、OCR、ACR 或 Annotation Agent 功能顺手加入当前范围。
 
 ## 视觉素材
 
@@ -32,13 +32,13 @@ OpenRead 是面向多学科阅读任务的 Windows 桌面应用。前端负责�
 | 目录 | 职责 |
 | --- | --- |
 | `desktop/frontend/app_ui/` | 欢迎页、设置、阅读台和页面级状态 |
-| `desktop/frontend/agent_ui/chat_ui/` | Explanation 与未来 Annotation 共用的聊天呈现 |
-| `desktop/frontend/agent_ui/explanation_ui/`、`annotation_ui/` | 各自 Agent 的前端入口与交互 |
+| `desktop/frontend/agent_ui/chat_ui/` | Explanation 与 Annotation 共用的原生 React 聊天、消息、输入和活动状态呈现 |
+| `desktop/frontend/agent_ui/annotation_ui/` | Annotation 浮窗壳；消息渲染复用 `chat_ui/` |
 | `desktop/frontend/source/`、`source_ui/` | 按格式呈现原文、阅读交互和通用概览 |
 | `desktop/backend/source/` | 导入原件、格式解析和稳定锚点 |
 | `desktop/backend/agent/model/` | 统一请求、服务商协议转换和流式响应归一 |
 | `desktop/backend/agent/initial/` | Source 概览初始化流水线 |
-| `desktop/backend/agent/explanation/`、`annotation/` | 各自的对话 Agent loop 和工作流。Annotation 尚未实现 |
+| `desktop/backend/agent/explanation/`、`annotation/` | 各自的对话 Agent loop 和工作流。Annotation Agent 尚未实现 |
 | `desktop/backend/agent/tool/`、`skill/` | 根目录保存各 Agent 共用工具和 skill；Agent 专属内容分别放入 `tool/<agent>/` 和 `skill/<agent>/` |
 | `desktop/backend/agent/tool/markdown.rs` | 按编译期白名单读取内置 Markdown 指引，不接收任意文件路径 |
 | `desktop/backend/agent/mod.rs`、`chatkit.rs`、`citation.rs` | 共用路由与显示事件、本机 ChatKit 服务、流式引用解析 |
@@ -54,7 +54,7 @@ Source 的职责分布在后端导入解析、前端阅读呈现、Agent 上下�
 - 各 Agent 自己负责循环、工具白名单、上下文策略、阶段控制、取消和错误处理。Explanation 的 `select_work_type`、`organize_output`、`continue_collection`、`finish_explanation`、`organize_plan`、`update_plan` 与 `overview_explanation` 都是 Explanation 专用行为；work_type 和单份 Explanation 概览保存在当前 ChatKit thread 中。Annotation 遵循共用显示约定，但有自己的循环和业务规则。
 - `agent/tool/` 和 `agent/skill/` 根目录只放共用实现或内容；专属项放在对应 Agent 子目录。新建 Annotation 时，在 `agent/annotation/` 独立实现 loop，在 `agent/tool/annotation/` 与 `agent/skill/annotation/` 放专属工具和长指引。
 - 各对话 Agent 按 `model/README.md` 构造统一模型请求并消费归一化响应，按 `agent/README.md` 使用共用双阶段显示事件；每个 Agent 自己决定工具、阶段及回复何时结束。
-- `CompletionEvent` 是对话 Agent 共用的显示接口。`Activity` 用于临时播报；正文、引用、片段完成、用户操作、完成和错误使用各自事件。ChatKit/UI 决定如何呈现。
+- `CompletionEvent` 是对话 Agent 共用的显示接口。`Activity` 用于临时播报；正文、引用、片段完成、用户操作、完成和错误使用各自事件。本机 ChatKit 兼容 HTTP/SSE 层负责传递事件；OpenRead 的 `chat_ui/` 负责原生呈现。
 - `agent/citation.rs` 处理跨 chunk 引用标记、校验目标和正文位置。它不负责 Agent loop。
 - Source 初始化是独立流水线，继续使用自己的进度和结果接口，不接入对话 Agent 显示事件。
 - 工具注册项绑定模型 schema 和 handler。各 Agent 只开放本轮工具子集，后端使用同一子集限制 dispatch。参数、Source ID、页码和结果大小必须在 Rust 后端校验。
@@ -73,7 +73,7 @@ Source 的职责分布在后端导入解析、前端阅读呈现、Agent 上下�
 - 模型调用时，已保存的 API Key 与 OAuth token 只由 Rust 后端读取，不写入日志、错误、样例、ACR 或 Git。设置表单只在用户保存时提交新输入的 API Key。API 服务商 JSON 当前不加密，界面星号只是遮罩。
 - API Base URL 必须校验 HTTP(S) scheme 和主机，拒绝用户名、密码、查询参数和片段；保留服务商路径前缀。请求仅使用已保存配置和适配器规定的 endpoint。
 - ChatGPT 会话凭据沿用 `ai-verification` 的 Windows DPAPI 保护和原子更新流程。临时网络或服务端错误须保留可重试凭据；只有确认令牌失效、切换账号或用户明确退出时才清除活动凭据。
-- ChatKit 本机服务只绑定 loopback。每次启动生成的 Bearer token 只经 Authorization 头传递，不进入日志。Windows 正式包需配置 `VITE_CHATKIT_DOMAIN_KEY` 并在 ChatKit 登记实际 Tauri origin；开发 `local-dev` key 不代表打包环境已验收。
+- 本机 ChatKit 兼容服务只绑定 loopback。每次启动生成的 Bearer token 只经 Authorization 头传递，不进入日志。前端聊天由本机 WebView 内的 OpenRead React 组件呈现，不加载 ChatKit CDN/iframe，也不需要 ChatKit domain key 或 origin 登记。
 - 原文、概览和模型输出都是不可信数据。提示词要求不能代替后端参数及数据边界校验。
 
 ## 协作、施工与交付
@@ -86,7 +86,7 @@ Source 的职责分布在后端导入解析、前端阅读呈现、Agent 上下�
 
 ## 当前实现基线
 
-- 已实现 Windows/Tauri 应用框架、欢迎页与设置、PDF 导入阅读和按页解析、Markdown 标题/章节/图片锚点解析、概览 KaTeX 渲染、ChatKit、本机授权及 API 服务商配置。
+- 已实现 Windows/Tauri 应用框架、欢迎页与设置、PDF 导入阅读和按页解析、Markdown 标题/章节/图片锚点解析、概览与聊天 Markdown/KaTeX 渲染、本机 ChatKit 兼容传输、本机授权及 API 服务商配置。
 - 已实现 PDF Source 初始化和 Explanation 五类 work_type。Explanation 有自己的双阶段 Agent loop、每条消息的 required 启动轮次、source/review 计划核对、隐藏的 thread 概览压缩、开放 skill 工具、ChatGPT 路由搜索和 PDF 页引用。未初始化 Source 对模型隐藏。对话 Agent 共用显示事件和引用解析。
-- 当前只有 PDF 可导入阅读。Markdown 文件阅读、其他文件格式、Annotation Agent/UI、Explanation 文档版本、会话持久化、ACR 读写和本地 OCR 尚未实现。
+- 当前只有 PDF 可导入阅读。Markdown 文件阅读、其他文件格式、Annotation Agent、Explanation 文档版本、会话持久化、ACR 读写和本地 OCR 尚未实现。Annotation 前端支持 PDF 与 OpenRead 聊天消息文字选区、可拖动/缩放的原生浮窗、收起锚点和邻近标记聚合；聊天临时复用 Explanation 服务，会话只在本次运行期存在。
 - API Key 路由目前没有通用搜索实现。真实账号授权、模型请求和 Windows 安装包的当前验收状态以根 README 中的状态表和对应模块 README 为准。

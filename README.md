@@ -2,7 +2,7 @@
 
 OpenRead 是面向多学科阅读任务的 Windows 桌面阅读器。用户在一个工作区管理原文，通过模型辅助阅读，并把阅读中形成的讲解、讨论和批注与原文关联起来。
 
-阅读工作区有三个产品模块。**Source** 是只读原文。**Explanation** 是围绕材料展开的主对话，产品目标还包括可保存和切换版本的讲解文档。**Annotation** 从原文、讲解或已有讨论中的位置打开局部对话，目标是把讨论整理为可追溯的便签。当前已实现 PDF 阅读、Source 初始化和 Explanation 主对话；PDF 文字选区已有临时 Annotation 浮窗，Annotation Agent、消息内选区、便签和持久化尚未实现。
+阅读工作区有三个产品模块。**Source** 是只读原文。**Explanation** 是围绕材料展开的主对话，产品目标还包括可保存和切换版本的讲解文档。**Annotation** 从原文、讲解或已有讨论中的位置打开局部对话，目标是把讨论整理为可追溯的便签。当前已实现 PDF 阅读、Source 初始化、Explanation 主对话，以及可从 PDF 和聊天消息选中文字打开的临时 Annotation 浮窗；Annotation Agent、便签和持久化尚未实现。
 
 ## 文档导航
 
@@ -14,7 +14,7 @@ OpenRead 是面向多学科阅读任务的 Windows 桌面阅读器。用户在�
 | [Source 初始化](desktop/backend/agent/initial/README.md) · [Explanation](desktop/backend/agent/explanation/README.md) · [Annotation Agent](desktop/backend/agent/annotation/README.md) | 对话与初始化工作流 |
 | [Agent 工具](desktop/backend/agent/tool/README.md) · [Explanation 工具](desktop/backend/agent/tool/explanation/README.md) · [Source 上下文](desktop/backend/agent/tool/source/README.md) · [共用阅读 skills](desktop/backend/agent/skill/README.md) · [Explanation skills](desktop/backend/agent/skill/explanation/README.md) | 共用工具、Agent 专属工具和提示词内容 |
 | [Source 导入与解析](desktop/backend/source/README.md) · [Markdown 锚点](desktop/backend/source/markdown/README.md) | 后端原文读取和稳定定位 |
-| [应用框架](desktop/frontend/app_ui/README.md) · [共用 Chat UI](desktop/frontend/agent_ui/chat_ui/README.md) · [Explanation UI](desktop/frontend/agent_ui/explanation_ui/README.md) · [Annotation UI](desktop/frontend/agent_ui/annotation_ui/README.md) | 前端应用、聊天和 Agent 入口 |
+| [应用框架](desktop/frontend/app_ui/README.md) · [共用 Chat UI](desktop/frontend/agent_ui/chat_ui/README.md) · [Annotation UI](desktop/frontend/agent_ui/annotation_ui/README.md) | 前端应用、聊天和批注浮窗 |
 | [Source 阅读 UI](desktop/frontend/source_ui/README.md) · [格式阅读器](desktop/frontend/source/README.md) · [PDF](desktop/frontend/source/PDF/README.md) · [Markdown / TeX](desktop/frontend/source/markdown/README.md) | 原文与概览的呈现和交互 |
 | [服务商配置](desktop/backend/providers/README.md) · [ChatGPT 授权](desktop/backend/ai-verification/README.md) | 两种模型来源的配置与授权 |
 
@@ -28,14 +28,14 @@ ACR（Annotation Co-Reading）是 OpenRead 计划提供的开放阅读档案格�
 
 | 模块 | 当前状态 |
 | --- | --- |
-| 桌面工作区 | Tauri 欢迎页、设置和全屏 Source/Explanation 双栏阅读台已实现；左上角 OpenRead 标志打开设置，左侧窄轨道只显示可见 Source 页面的批注编号。会话与 Source 工作区仅在当前运行期存在。 |
+| 桌面工作区 | Tauri 欢迎页、设置和全屏 Source/Explanation 双栏阅读台已实现；左上角 OpenRead 标志打开设置，Source 初始化或对话生成期间也可切换，后台 Reader 保持挂载。左侧窄轨道显示当前可见 Source 锚点的批注编号与聚合数量。会话与 Source 工作区仅在当前运行期存在。 |
 | PDF Source | 已实现 PDF 导入、阅读、按页文字解析和页面图像。Markdown 标题、章节及图片源锚点解析已实现，Markdown 文件导入和阅读尚未实现。 |
 | Source 初始化 | 已实现 PDF 分段概览。使用页面文字和图像请求模型，最终概览还包括供 Explanation 参考的逻辑分段建议。概览保存在前后端内存中，不持久化。 |
 | Explanation | 已实现五类 work_type、开放 skill 按需获取、固定启动工具顺序、计划核对、双阶段输出控制、按需搜索、可点击引用、线程内摘要压缩和运行期多 thread 标签。标签可删除，切换标签时其他会话继续生成。讲解文档版本及跨会话保存尚未实现。 |
-| Annotation | 当前 PDF Source 文字选区可打开跨双栏的可拖动、可缩放 ChatKit 浮窗，收起后在左侧轨道保留编号并可恢复会话。此 UI 临时复用 Explanation 后端。Annotation Agent、ChatKit 内选区、便签、附件和持久化尚未实现。 |
+| Annotation | PDF Source 或 OpenRead 聊天消息中的文字选区可打开跨双栏的可拖动、可缩放原生浮窗；收起后锚点保留淡标记，PDF 标记在左侧轨道显示，聊天标记显示在消息旁。邻近标记合并成数量气泡并可从列表恢复会话；确认删除会移除标记和运行期 thread。此 UI 临时复用 Explanation 后端。Annotation Agent、便签、附件和持久化尚未实现。 |
 | 模型和账号 | 支持恢复 ChatGPT 登录和上次的账号模型列表，启动时刷新目录。API 服务商模型来自本机配置。Explanation 的 ChatGPT 连接失败时可持续重连，用户可终止回复。Windows 安装环境中的登录、授权和真实模型请求仍待验收。 |
 | ACR 与其他格式 | ACR 读写和 PDF 以外的文件导入尚未实现。TXT、EPUB、DOC/DOCX、PPT/PPTX 为产品目标。 |
-| Windows 安装包 | 之前生成过 0.1.0 x64 未签名 NSIS 本地包。该包不代表当前工作区已重新打包、安装或完成真实模型验收。 |
+| Windows 安装包 | 2026-12-02 已从当前工作区生成 0.1.0 x64 未签名 NSIS 本地包；尚未安装验收，也不代表真实登录、额度授权或模型请求已验收。 |
 
 本页将当前行为、产品目标和格式草案分开标注。目标或草案内容不代表已实现功能。
 
@@ -48,9 +48,8 @@ desktop/
   frontend/                         TypeScript、React、CSS、Vite
     app_ui/                          欢迎页、设置、阅读台和页面状态
     agent_ui/
-      chat_ui/                       共用 ChatKit 渲染、输入和模型选择
-      explanation_ui/                Explanation 主对话入口
-      annotation_ui/                 PDF 选区 Annotation 浮窗，聊天暂复用 Explanation
+      chat_ui/                       原生共用聊天、消息、输入和模型选择
+      annotation_ui/                 PDF/聊天选区 Annotation 浮窗，聊天暂复用 Explanation
     source_ui/                       通用 Source 概览视图
     source/
       PDF/                            PDF 阅读、文本选区和区域截图接口
@@ -81,7 +80,8 @@ PDF 页码从 1 开始且包含封面，页内矩形以页面左上角归一化�
 ### 技术栈
 
 - 桌面壳与本机命令使用 Tauri 2。后端使用 Rust、Axum、Tokio、Serde 和 reqwest。
-- 前端使用 TypeScript、React、Vite 和 ChatKit React。PDF 阅读使用 PDF.js，Markdown 使用 react-markdown / GFM，数学公式使用 KaTeX。
+- 前端使用 TypeScript、React 和 Vite；聊天消息与输入由 OpenRead 本机组件呈现。PDF 阅读使用 PDF.js，Markdown 使用 react-markdown / GFM，数学公式使用 KaTeX。
+- `agent/chatkit.rs` 保留本机 ChatKit 兼容 HTTP/SSE 传输与线程接口；它不加载远端前端组件。对话请求仍按所选模型路由访问对应服务商。
 - API Key 服务商走通用 Chat Completions 适配器。ChatGPT 登录路由走 Responses 适配器。用户可在设置表单提交新 API Key，保存后的 Key 与 OAuth token 仅由后端读取并用于请求，界面不读取已保存的 Key。
 
 ## Agent 模型请求与响应公约
@@ -127,7 +127,7 @@ flowchart TD
     H --> C
     G -->|有效阶段转换信号| M[标记下一轮进入阶段 2]
     M --> C
-    G --> U[ChatKit 临时显示取材文字、搜索进度和真实工具状态]
+    G --> U[本机 OpenRead Chat UI 临时显示取材文字、搜索进度和真实工具状态]
     F -->|阶段 2 · 面向用户的正式输出| N[清除当前片段 Activity，以 Delta 流式追加正文]
     N -->|正常完成| Z[回复结束]
     N -->|续写当前片段| C
@@ -136,7 +136,7 @@ flowchart TD
 
 阶段 1 的可见内容是模型公开输出的过程文字、搜索进度和实际工具状态，不包括隐藏推理或服务商不透明上下文。阶段 2 的 `Delta` 写入同一条助手消息。需要下一片段资料时先完成当前片段，再回阶段 1。取消或错误时清理临时显示，保留已输出正文和已完成引用。
 
-目前 Explanation loop 实现这套显示约定。未来 Annotation 使用共用 `CompletionEvent` 和 ChatKit 显示规则，并自行定义 Agent loop。Source 初始化不是对话 Agent，使用独立进度与结果接口。阶段事件、调用入口和引用解析的职责见 [Agent README](desktop/backend/agent/README.md)。
+目前 Explanation loop 实现这套显示约定，前端由 OpenRead 原生 Chat UI 呈现本机 HTTP/SSE 事件。未来 Annotation Agent 可使用共用 `CompletionEvent`，并自行定义 Agent loop。Source 初始化不是对话 Agent，使用独立进度与结果接口。阶段事件、调用入口和引用解析的职责见 [Agent README](desktop/backend/agent/README.md)。
 
 ## Source 初始化
 
@@ -148,13 +148,13 @@ ChatGPT 路由可按需联网搜索。API Key 路由没有通用搜索实现，�
 
 Explanation 是围绕当前 Source 的主对话 Agent。它可以回答独立知识问题、讲解材料、伴读讨论或回顾。需要证据时先读概览，再按需回读 PDF 页面；引用从流式正文标记转换为可点击的 PDF 页或网页注释。
 
-新 thread 的首次消息依次 required 调用 `list_sources`、`get_overview`、`select_work_type`。已有 thread 的后续消息在概览后增加 required 的 `should_create_new_explanation` 建议轮；接受建议会结束当前 loop，并在新的 Explanation 标签中自动发送原问题和模型，拒绝后继续 work_type 选择。每个标签保留独立 ChatKit 会话，切换标签不会中断其他会话的生成。后续阶段一工具设为 auto；source 讲解和复盘会先建立本轮计划。阶段二完成正文后另有 required 的继续/结束控制轮；最终结束时以隐藏的 `overview_explanation` 更新当前线程唯一摘要，后续模型请求用摘要替代已概括的旧历史，ChatKit 仍保留完整显示记录。线程、work_type 和概览只在进程内存中。实现流程、上下文组装和阶段控制见[Explanation README](desktop/backend/agent/explanation/README.md)。
+新 thread 的首次消息依次 required 调用 `list_sources`、`get_overview`、`select_work_type`。已有 thread 的后续消息在概览后增加 required 的 `should_create_new_explanation` 建议轮；接受建议会结束当前 loop，并在新的 Explanation 标签中自动发送原问题和模型，拒绝后继续 work_type 选择。每个标签保留独立运行期 thread 和 OpenRead Chat UI，会话切换不会中断其他会话的生成。后续阶段一工具设为 auto；source 讲解和复盘会先建立本轮计划。阶段二完成正文后另有 required 的继续/结束控制轮；最终结束时以隐藏的 `overview_explanation` 更新当前线程唯一摘要，后续模型请求用摘要替代已概括的旧历史，前端仍保留完整显示记录。线程、work_type 和概览只在进程内存中。实现流程、上下文组装和阶段控制见[Explanation README](desktop/backend/agent/explanation/README.md)。
 
 ## Annotation
 
 Annotation 的目标入口包括选中文字或完整公式、PDF 页面及页面区域。它与锚点分开管理浮窗屏幕位置，允许关闭后恢复讨论、从回复继续追问，并把完整讨论整理为 `comment` 或 `question` 便签。用户无需事先选择便签类型。便签需要关联回完整讨论，ACR 也要保存锚点和关系。
 
-当前前端已支持从 PDF Source 选择文字后打开 Annotation 浮窗。浮窗可以跨 Source/Explanation 两栏移动、从四边和角缩放；收起后，左侧空白轨道会在锚点仍位于可视 PDF 区域时显示编号，点击可恢复原 ChatKit 会话。会话仅存在当前运行期，聊天临时路由到 Explanation Agent。ChatKit iframe 内文字选区、其他内容类型、便签整理、独立 Annotation Agent 和持久化仍未实现。后端规划见[Annotation Agent README](desktop/backend/agent/annotation/README.md)，前端实现与边界见 [Annotation UI README](desktop/frontend/agent_ui/annotation_ui/README.md)。
+当前前端支持从 PDF Source、Explanation 消息和 Annotation 消息选择文字后打开 Annotation 浮窗。浮窗可以跨 Source/Explanation 两栏移动、从四边和角缩放；收起后锚点保留淡标记，PDF 锚点在左侧轨道显示，聊天锚点显示在原消息旁。相邻标记会合并为数量气泡，点开后可从讨论列表恢复对应会话；单条仍显示“1”。确认删除会移除锚点及对应运行期 thread，删除父批注也会清理其嵌套批注。会话仅存在当前运行期，聊天临时路由到 Explanation Agent。便签整理、独立 Annotation Agent、附件和持久化仍未实现。后端规划见[Annotation Agent README](desktop/backend/agent/annotation/README.md)，前端实现与边界见 [Annotation UI README](desktop/frontend/agent_ui/annotation_ui/README.md)。
 
 ## Windows 构建与发布
 
@@ -183,7 +183,6 @@ $src = "\\wsl.localhost\Ubuntu-22.04\home\zyc\projects\OpenRead"
 $build = Join-Path $env:TEMP ("OpenRead-build-" + [guid]::NewGuid().ToString("N"))
 $target = Join-Path $env:TEMP "openread-target"
 $oldCargoTargetDir = $env:CARGO_TARGET_DIR
-$oldChatKitDomainKey = $env:VITE_CHATKIT_DOMAIN_KEY
 
 New-Item -ItemType Directory -Path $build | Out-Null
 robocopy $src $build /E /COPY:DAT /R:1 /W:1 /XD "$src\.git" "$src\desktop\backend\target" "$src\desktop\frontend\node_modules" "$src\desktop\frontend\dist" /NFL /NDL /NJH /NJS /NP
@@ -195,7 +194,6 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "安装前端依赖失败" }
 
     $env:CARGO_TARGET_DIR = $target
-    $env:VITE_CHATKIT_DOMAIN_KEY = "local-dev"
     npm.cmd run tauri -- build
     if ($LASTEXITCODE -ne 0) { throw "Tauri 构建失败" }
 }
@@ -204,11 +202,6 @@ finally {
         Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
     } else {
         $env:CARGO_TARGET_DIR = $oldCargoTargetDir
-    }
-    if ($null -eq $oldChatKitDomainKey) {
-        Remove-Item Env:VITE_CHATKIT_DOMAIN_KEY -ErrorAction SilentlyContinue
-    } else {
-        $env:VITE_CHATKIT_DOMAIN_KEY = $oldChatKitDomainKey
     }
     Pop-Location
 }
@@ -222,6 +215,6 @@ Write-Host "安装包：$installer"
 Remove-Item -LiteralPath $build -Recurse -Force
 ```
 
-安装包位于 `$env:CARGO_TARGET_DIR\release\bundle\nsis\`。构建目录和验收文件放在系统临时目录。未签名本地包不代表正式发布。正式 Windows 包需配置 `VITE_CHATKIT_DOMAIN_KEY` 并登记实际 Tauri origin。真实登录、额度授权和模型请求需要分别从用户入口验收。
+安装包位于 `$env:CARGO_TARGET_DIR\release\bundle\nsis\`。构建目录和验收文件放在系统临时目录。未签名本地包不代表正式发布。真实登录、额度授权和模型请求需要分别从用户入口验收。
 
-正式安装包计划通过 [GitHub Releases](https://github.com/zyc-lIIll/OpenRead/releases) 分发。打包配置和 ChatKit origin 约定见 [Chat UI README](desktop/frontend/agent_ui/chat_ui/README.md)。
+正式安装包计划通过 [GitHub Releases](https://github.com/zyc-lIIll/OpenRead/releases) 分发。聊天前端使用本机 WebView 组件，不需 ChatKit origin 登记；本机聊天传输及凭据边界见 [Chat UI README](desktop/frontend/agent_ui/chat_ui/README.md)。

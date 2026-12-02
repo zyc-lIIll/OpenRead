@@ -6,6 +6,7 @@ import "./PdfViewer.css";
 
 export type PdfViewState = { page: number; zoom: number; fitWidth: number };
 export type PdfTextSelection = { selection: PdfSelection; range: Range; bounds: { left: number; top: number; right: number; bottom: number } };
+export type PdfAnnotationMark = { id: string; selection: PdfSelection };
 type InitializationControls = {
   hasOverview: boolean;
   busy: boolean;
@@ -16,7 +17,7 @@ type InitializationControls = {
   viewOverview: () => void;
   cancel: () => void;
 };
-type Props = { sourceId: string; name: string; state: PdfViewState; onState: (state: PdfViewState) => void; initialization: InitializationControls; onTextSelection?: (selection?: PdfTextSelection) => void; onPageGeometryChange?: () => void };
+type Props = { sourceId: string; name: string; state: PdfViewState; onState: (state: PdfViewState) => void; initialization: InitializationControls; onTextSelection?: (selection?: PdfTextSelection) => void; onPageGeometryChange?: () => void; annotationMarks?: PdfAnnotationMark[] };
 const pageGeometry = new Map<string, { page: PDFPageProxy; viewport: PageViewport }>();
 const geometryKey = (sourceId: string, page: number) => `${sourceId}:${page}`;
 const renderOwners = new Set<string>();
@@ -165,11 +166,12 @@ export function pdfSelectionClientRect(selection: PdfSelection): DOMRect | undef
   return new DOMRect(pageRect.left + x1, pageRect.top + y1, x2 - x1, y2 - y1);
 }
 
-export function PdfViewer({ sourceId, name, state, onState, initialization, citationJump, onCitationJumped, onTextSelection, onPageGeometryChange }: Props & {
+export function PdfViewer({ sourceId, name, state, onState, initialization, citationJump, onCitationJumped, onTextSelection, onPageGeometryChange, annotationMarks = [] }: Props & {
   citationJump?: { sourceId: string; pageNumber: number };
   onCitationJumped?: (sourceId: string) => void;
 }) {
   const scroll = useRef<HTMLDivElement>(null);
+  const viewerRoot = useRef<HTMLDivElement>(null);
   const [scrollRoot, setScrollRoot] = useState<HTMLDivElement | null>(null);
   const [document, setDocument] = useState<PDFDocumentProxy>();
   const [documentError, setDocumentError] = useState("");
@@ -327,8 +329,17 @@ export function PdfViewer({ sourceId, name, state, onState, initialization, cita
       const page = Number(current?.dataset.pageNumber);
       if (page && page !== state.page) onState({ ...state, page });
     }}>
-      {document ? <div className="pdfViewer pdf-viewer" data-source-id={sourceId} data-testid="pdf-viewer">
+      {document ? <div ref={viewerRoot} className="pdfViewer pdf-viewer" data-source-id={sourceId} data-testid="pdf-viewer">
         {Array.from({ length: pageCount }, (_, index) => <Page key={`${sourceId}:${index + 1}`} document={document} sourceId={sourceId} number={index + 1} width={state.fitWidth || width} zoom={state.zoom} root={scrollRoot} onReady={onReady} />)}
+        {annotationMarks.map((mark) => {
+          if (mark.selection.sourceId !== sourceId) return null;
+          const rect = pdfSelectionClientRect(mark.selection);
+          const rootRect = viewerRoot.current?.getBoundingClientRect();
+          if (!rect || !rootRect || !rect.width || !rect.height) return null;
+          return <div key={mark.id} className="annotation-anchor-mark" aria-hidden="true" style={{
+            left: rect.left - rootRect.left, top: rect.top - rootRect.top, width: rect.width, height: rect.height,
+          }} />;
+        })}
       </div> : documentError ? <div className="pdf-loading error" role="alert">{documentError}</div> : <div className="pdf-loading" role="status">正在打开 PDF…</div>}
     </div>
   </div>;

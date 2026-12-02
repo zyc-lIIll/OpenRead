@@ -12,4 +12,4 @@ Annotation 应复用 `agent/model/` 的统一请求与归一化响应、`Complet
 
 未来实现时，loop 放在 `agent/annotation/agent_loop.rs`；Annotation 专属工具放在 `agent/tool/annotation/`，专属长指引放在 `agent/skill/annotation/`。`agent/tool/` 与 `agent/skill/` 根目录只放可共用项。长指引写在 Markdown 中，由后端白名单加载；短固定 prompt 留在实际调用它的程序内。
 
-Source 锚点与浮窗屏幕位置分别保存。Annotation 关系和持久化归未来的 `desktop/backend/annotation/`；ACR 档案关系见[顶层 ACR 草案](../../../../ACR/README.md)。后端数据结构与 Agent 工作流尚未实现。前端现有 PDF 文字选区浮窗暂时复用 Explanation ChatKit 服务，具体边界见[Annotation UI README](../../../frontend/agent_ui/annotation_ui/README.md)。
+Source 锚点与浮窗屏幕位置分别保存。Annotation 关系和持久化归未来的 `desktop/backend/annotation/`；ACR 档案关系见[顶层 ACR 草案](../../../../ACR/README.md)。后端数据结构与 Agent 工作流尚未实现。前端现可从 PDF 或 Explanation/Annotation 聊天消息文字选区打开浮窗；对话临时复用本机 ChatKit 兼容服务中的 Explanation 路由，具体边界见[Annotation UI README](../../../frontend/agent_ui/annotation_ui/README.md)。

@@ -15,6 +15,7 @@ type MarkdownNode = {
   children?: MarkdownNode[];
 };
 type SourceRange = { start: number; end: number };
+export type MarkdownCitation = { index: number; label: string; key: string; value: unknown };
 
 function isEscaped(markdown: string, index: number) {
   let backslashes = 0;
@@ -69,6 +70,85 @@ export function safeExternalUrl(value: string | undefined) {
 
 function safeMarkdownUrl(value: string) {
   return safeExternalUrl(value) ?? (value.startsWith("#") ? value : undefined);
+}
+
+function codePointOffset(markdown: string, index: number) {
+  let offset = 0;
+  for (const character of markdown) {
+    if (index <= 0) break;
+    offset += character.length;
+    index--;
+  }
+  return offset;
+}
+
+function citationProtectedRanges(markdown: string) {
+  const tree = unified().use(remarkParse).use(remarkMath).parse(markdown) as unknown as MarkdownNode;
+  const ranges: { start: number; end: number; block: boolean }[] = [];
+  const visit = (node: MarkdownNode) => {
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (start !== undefined && end !== undefined
+      && ["code", "inlineCode", "math", "inlineMath"].includes(node.type)) {
+      const source = markdown.slice(start, end);
+      const line = lineBounds(markdown, start);
+      const lineEnd = lineBounds(markdown, end).end;
+      const singleLineBlockMath = node.type === "inlineMath" && source.startsWith("$$") && source.endsWith("$$")
+        && !source.includes("\n") && blockContinuationPrefix(markdown.slice(line.start, start)) !== undefined
+        && markdown.slice(end, lineEnd).trim() === "";
+      ranges.push({ start, end, block: node.type === "code" || node.type === "math" || singleLineBlockMath });
+    }
+    node.children?.forEach(visit);
+  };
+  visit(tree);
+  ranges.sort((a, b) => a.start - b.start);
+
+  for (let index = 0; index < markdown.length;) {
+    const protectedRange = ranges.find((range) => range.start <= index && index < range.end);
+    if (protectedRange) { index = protectedRange.end; continue; }
+    const opener = markdown.startsWith("\\(", index)
+      ? { close: "\\)", block: false }
+      : markdown.startsWith("\\[", index) ? { close: "\\]", block: true } : undefined;
+    if (!opener || isEscaped(markdown, index)) { index++; continue; }
+
+    let closeIndex = index + 2;
+    while (closeIndex < markdown.length) {
+      const nested = ranges.find((range) => range.start <= closeIndex && closeIndex < range.end);
+      if (nested) closeIndex = nested.end;
+      else if (markdown.startsWith(opener.close, closeIndex) && !isEscaped(markdown, closeIndex)) break;
+      else closeIndex++;
+    }
+    if (closeIndex < markdown.length) {
+      ranges.push({ start: index, end: closeIndex + 2, block: opener.block });
+      index = closeIndex + 2;
+    } else index += 2;
+  }
+  return ranges;
+}
+
+function addCitationLinks(markdown: string, citations: MarkdownCitation[]) {
+  if (!citations.length) return markdown;
+  const protectedRanges = citationProtectedRanges(markdown);
+  let result = markdown;
+  const indexed = citations.map((citation, key) => {
+    let offset = codePointOffset(markdown, citation.index);
+    const protectedRange = protectedRanges.find((range) => (offset > range.start && offset < range.end)
+      || (range.block && offset === range.end));
+    const block = !!protectedRange?.block;
+    if (protectedRange) {
+      offset = protectedRange.end;
+      if (block) while (offset < markdown.length && /[\r\n]/.test(markdown[offset])) offset++;
+    }
+    return { citation, key, offset, block };
+  })
+    .sort((a, b) => b.offset - a.offset || b.key - a.key);
+  for (const { citation, key, offset, block } of indexed) {
+    const marker = block
+      ? `${offset > 0 && markdown[offset - 1] !== "\n" ? "\n" : ""}[${citation.label}](#openread-citation-${key})${offset < markdown.length ? "\n" : ""}`
+      : ` [${citation.label}](#openread-citation-${key})`;
+    result = result.slice(0, offset) + marker + result.slice(offset);
+  }
+  return result;
 }
 
 function prepareMathDelimiters(markdown: string) {
@@ -187,19 +267,27 @@ function rehypeKeepFencedMathAsCode() {
   };
 }
 
-export function MarkdownRenderer({ markdown, onOpenExternal }: {
+export function MarkdownRenderer({ markdown, onOpenExternal, citations = [], onCitationClick }: {
   markdown: string;
   onOpenExternal: (event: MouseEvent<HTMLAnchorElement>, url: string) => void;
+  citations?: MarkdownCitation[];
+  onCitationClick?: (citation: MarkdownCitation["value"]) => void;
 }) {
-  const renderedMarkdown = useMemo(() => prepareMathDelimiters(markdown), [markdown]);
+  const renderedMarkdown = useMemo(() => prepareMathDelimiters(addCitationLinks(markdown, citations)), [citations, markdown]);
   const components = useMemo<Components>(() => ({
     a({ href, children }) {
+      const citationIndex = /^#openread-citation-(\d+)$/.exec(href ?? "");
+      if (citationIndex && onCitationClick) {
+        const citation = citations[Number(citationIndex[1])];
+        if (citation) return <button type="button" className="markdown-citation"
+          onClick={() => onCitationClick(citation.value)}>{children}</button>;
+      }
       const url = safeMarkdownUrl(href ?? "");
       if (!url) return <>{children}</>;
       if (url.startsWith("#")) return <a href={url}>{children}</a>;
       return <a href={url} onClick={(event) => onOpenExternal(event, url)}>{children}</a>;
     },
-  }), [onOpenExternal]);
+  }), [citations, onCitationClick, onOpenExternal]);
 
   return <div className="markdown-renderer">
     <Markdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKeepFencedMathAsCode, [rehypeKatex, { throwOnError: false }]]}

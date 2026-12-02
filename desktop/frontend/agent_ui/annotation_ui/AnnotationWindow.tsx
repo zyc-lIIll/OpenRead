@@ -1,49 +1,55 @@
-import { useCallback, useRef, type PointerEvent, type KeyboardEvent } from "react";
-import type { Entity } from "@openai/chatkit-react";
-import { ChatKitChat, type ChatKitConnection, type ChatKitThreadSummary, type ExplanationHandoff } from "../chat_ui/ChatKitChat";
+import { useCallback, useRef, useState, type PointerEvent, type KeyboardEvent } from "react";
+import { ChatSession, type ChatConnection, type ChatThreadSummary, type ChatTextSelection, type ChatCitationTarget, type ChatAnnotationMark, type ExplanationHandoff } from "../chat_ui/ChatSession";
 import type { Theme } from "../../app_ui/settings";
 import type { ChatModelOption, ModelSource, ReasoningEffort } from "../../app_ui/models";
-import type { PdfSelection } from "../../source/PDF/document";
 import "./annotation.css";
 
 export type AnnotationPosition = { left: number; top: number; width: number; height: number };
 
-export function AnnotationWindow({ id, number, source, sourceName, position, bounds, open, connection, models, defaultPreferenceKey,
-  modelSource, reasoningEffort, theme, initialDraft, autoSend, onPositionChange, onClose, onHandoff,
-  onThreadIdChange, onThreadReset, onThreadsChange, onCitationClick, zIndex, onFocus }: {
+export function AnnotationWindow({ id, number, quote, anchorLabel, position, bounds, open, connection, models, defaultPreferenceKey,
+  modelSource, reasoningEffort, onReasoningEffortChange, theme, initialDraft, autoSend, annotationMarks,
+  onPositionChange, onClose, onDelete, onHandoff, onCreateAnnotation, onOpenAnnotation,
+  onRetryHandoff, onThreadIdChange, onThreadsChange, onCitationClick, zIndex, onFocus }: {
   id: string;
   number: number;
-  source: PdfSelection;
-  sourceName: string;
+  quote: string;
+  anchorLabel: string;
   position: AnnotationPosition;
   bounds: { width: number; height: number };
   open: boolean;
-  connection: ChatKitConnection;
+  connection: ChatConnection;
   models: ChatModelOption[];
   defaultPreferenceKey?: string;
   modelSource: ModelSource;
   reasoningEffort: ReasoningEffort;
+  onReasoningEffortChange: (effort: ReasoningEffort) => void;
   theme: Theme;
   initialDraft?: string;
   autoSend?: ExplanationHandoff;
+  annotationMarks: ChatAnnotationMark[];
   onPositionChange: (id: string, position: AnnotationPosition) => void;
   onClose: (id: string) => void;
+  onDelete: (id: string) => void;
   onHandoff: (id: string, handoff: ExplanationHandoff) => void;
+  onCreateAnnotation: (selection: ChatTextSelection) => void;
+  onOpenAnnotation: (id: string) => void;
+  onRetryHandoff: (id: string, handoff: ExplanationHandoff) => void;
   onThreadIdChange: (id: string, tabKey: string, threadId: string | null) => void;
-  onThreadReset: (id: string, tabKey: string) => void;
-  onThreadsChange: (id: string, tabKey: string, threadId: string, threads: ChatKitThreadSummary[]) => void;
-  onCitationClick: (entity: Entity) => void;
+  onThreadsChange: (id: string, tabKey: string, threadId: string, threads: ChatThreadSummary[]) => void;
+  onCitationClick: (target: ChatCitationTarget) => void;
   zIndex: number;
   onFocus: (id: string) => void;
 }) {
   const gesture = useRef<{ id: number; side: string; x: number; y: number; rect: AnnotationPosition } | undefined>(undefined);
+  const [firstDraft] = useState(initialDraft);
   const handlePositionChange = useCallback((next: AnnotationPosition) => onPositionChange(id, next), [id, onPositionChange]);
   const handleClose = useCallback(() => onClose(id), [id, onClose]);
+  const handleDelete = useCallback(() => onDelete(id), [id, onDelete]);
   const handleFocus = useCallback(() => onFocus(id), [id, onFocus]);
   const handleHandoff = useCallback((handoff: ExplanationHandoff) => onHandoff(id, handoff), [id, onHandoff]);
+  const handleRetryHandoff = useCallback((handoff: ExplanationHandoff) => onRetryHandoff(id, handoff), [id, onRetryHandoff]);
   const handleThreadIdChange = useCallback((tabKey: string, threadId: string | null) => onThreadIdChange(id, tabKey, threadId), [id, onThreadIdChange]);
-  const handleThreadReset = useCallback((tabKey: string) => onThreadReset(id, tabKey), [id, onThreadReset]);
-  const handleThreadsChange = useCallback((tabKey: string, threadId: string, threads: ChatKitThreadSummary[]) => onThreadsChange(id, tabKey, threadId, threads), [id, onThreadsChange]);
+  const handleThreadsChange = useCallback((tabKey: string, threadId: string, threads: ChatThreadSummary[]) => onThreadsChange(id, tabKey, threadId, threads), [id, onThreadsChange]);
 
   function start(event: PointerEvent<HTMLElement>, side: string) {
     if (event.button !== 0) return;
@@ -95,19 +101,29 @@ export function AnnotationWindow({ id, number, source, sourceName, position, bou
     <div className="annotation-dragbar" onPointerDown={(event) => start(event, "move")}>
       <span className="annotation-window-index">{number}</span>
       <div className="annotation-window-title"><strong>批注讨论</strong><small>暂用 Explanation 聊天服务</small></div>
-      <button type="button" className="quiet annotation-window-close" aria-label="收起批注" title="收起并保留数字标记"
-        onPointerDown={(event) => event.stopPropagation()} onClick={handleClose}>×</button>
+      <div className="annotation-window-actions" onPointerDown={(event) => event.stopPropagation()}>
+        <button type="button" className="quiet annotation-window-delete" aria-label="删除批注" title="删除批注"
+          onClick={handleDelete}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+            <path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7" />
+          </svg>
+        </button>
+        <button type="button" className="quiet annotation-window-close" aria-label="收起批注" title="收起并保留数字标记"
+          onClick={handleClose}>×</button>
+      </div>
     </div>
     <div className="annotation-source-card">
-      <small>{sourceName} · 第 {source.pageNumber} 页</small>
-      <blockquote>{source.text}</blockquote>
+      <small>{anchorLabel}</small>
+      <blockquote>{quote}</blockquote>
     </div>
     <div className="annotation-chat-region">
-      {/* shortcut: share Explanation ChatKit until Annotation backend and message selection support exist. */}
-      <ChatKitChat connection={connection} models={models} defaultPreferenceKey={defaultPreferenceKey}
-        modelSource={modelSource} reasoningEffort={reasoningEffort} theme={theme} tabKey={id}
-        initialThread={null} autoSend={autoSend} initialDraft={initialDraft} onCitationClick={onCitationClick}
-        onHandoff={handleHandoff} onThreadIdChange={handleThreadIdChange} onThreadReset={handleThreadReset} onThreadsChange={handleThreadsChange} />
+      <ChatSession connection={connection} models={models} defaultPreferenceKey={defaultPreferenceKey}
+        modelSource={modelSource} reasoningEffort={reasoningEffort} onReasoningEffortChange={onReasoningEffortChange}
+        theme={theme} tabKey={id} annotationMarks={annotationMarks}
+        initialThread={null} autoSend={autoSend} initialDraft={firstDraft} onCitationClick={onCitationClick}
+        onCreateAnnotation={onCreateAnnotation} onOpenAnnotation={onOpenAnnotation}
+        onHandoff={handleHandoff} onRetryHandoff={handleRetryHandoff}
+        onThreadIdChange={handleThreadIdChange} onThreadsChange={handleThreadsChange} />
     </div>
     {(["n", "s", "e", "w", "nw", "ne", "sw", "se"] as const).map((side) => <div key={side}
       className={`annotation-resize annotation-resize-${side}`} role="separator" tabIndex={0}

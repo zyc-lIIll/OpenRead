@@ -116,7 +116,7 @@ export function Settings({ back, theme, setTheme, badgeOpacity, setBadgeOpacity,
           </label>)}
         </fieldset>
         <label className="badge-opacity-setting">
-          <span><strong>批注标记透明度</strong><small className="muted">控制阅读台左侧数字气泡的透明度。</small></span>
+          <span><strong>批注标记透明度</strong><small className="muted">控制阅读台左侧批注气泡的透明度。</small></span>
           <input type="range" min="20" max="100" value={badgeOpacity}
             onChange={(event) => setBadgeOpacity(Number(event.currentTarget.value))} />
           <output>{badgeOpacity}%</output>

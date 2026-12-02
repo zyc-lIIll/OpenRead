@@ -12,8 +12,18 @@
   "app": {
     "windows": [{ "label": "main", "title": "OpenRead", "width": 1240, "height": 820, "minWidth": 760, "minHeight": 600 }],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' https://cdn.platform.openai.com; child-src 'self' https://cdn.platform.openai.com; frame-src 'self' https://cdn.platform.openai.com; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:*; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+      "csp": "default-src 'self'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:*; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
     }
   },
-  "bundle": { "active": true, "targets": ["nsis"], "icon": ["icons/icon.png", "icons/icon.ico"] }
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico"
+      }
+    }
+  }
 }

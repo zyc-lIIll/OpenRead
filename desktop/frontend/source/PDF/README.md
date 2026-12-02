@@ -19,6 +19,6 @@ PDF 导入、阅读、逐页文字解析与初始化图像已接入。PDF.js wor
 
 Explanation PDF 引用由 `app_ui` 激活 Source。阅读器等文档加载后验证页码并跳转。当前页状态按文件标签保留。
 
-PDF 文字选区入口目前可打开跨 Source/Explanation 双栏的 Annotation 浮窗。Reader 使用锚点可见矩形把编号标记放在左侧空白轨道；标记仅在对应 Source 为当前标签且选区仍与 PDF 可视区域相交时显示。临时 Range 断开或折叠时，会用 PDF 页内归一化矩形和当前 `PageViewport` 重新投影标记位置，支持页面旋转和缩放；页面几何尚未就绪时标记等页面渲染完成后显示。
+PDF 文字选区入口目前可打开跨 Source/Explanation 双栏的 Annotation 浮窗。折叠批注的稳定页内矩形交给 `PdfViewer` 绘制淡锚点标记；Reader 将锚点可见矩形映射到左侧 44px 轨道。轨道标记仅在对应 Source 为当前标签且锚点仍与 PDF 可视区域相交时显示；若气泡占位将重叠，相邻标记会合并成数量气泡。临时 Range 断开或 PDF 重绘时，会用 PDF 页内归一化矩形和当前 `PageViewport` 重新投影，支持页面旋转和缩放；页面几何尚未就绪时标记等页面渲染完成后显示。
 
 产品目标还包括整页提问、拖动矩形框选和向 Annotation 传递截图及锚点。整页/框选入口、截图预览和独立 Annotation Agent 尚未实现。扫描 PDF 有文本层时可提取文字，无文本层时可把图像交给视觉模型；当前不做本地 OCR。需要密码的文件会在当前标签报告。

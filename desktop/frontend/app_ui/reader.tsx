@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
-import type { Entity } from "@openai/chatkit-react";
 import { Channel } from "@tauri-apps/api/core";
 import { call, errorMessage } from "./commands";
 import { Confirm } from "./confirm";
-import { ChatKitChat, type ChatKitConnection, type ChatKitThreadSummary, type ExplanationHandoff } from "../agent_ui/chat_ui/ChatKitChat";
+import { ChatSession, type ChatConnection, type ChatThreadSummary, type ChatTextSelection, type ChatCitationTarget, type ExplanationHandoff } from "../agent_ui/chat_ui/ChatSession";
+import type { ChatAnnotationMark } from "../agent_ui/chat_ui/chatTypes";
 import type { Theme } from "./settings";
 import type { ChatModelOption, DefaultModels, ModelCatalogState, ModelSource, ReasoningEffort } from "./models";
-import { PdfViewer, pdfSelectionClientRect, type PdfTextSelection, type PdfViewState } from "../source/PDF/PdfViewer";
+import { PdfViewer, pdfSelectionClientRect, type PdfAnnotationMark, type PdfTextSelection, type PdfViewState } from "../source/PDF/PdfViewer";
 import type { PdfSelection } from "../source/PDF/document";
 import { connectPdfParser, releasePdfDocument } from "../source/PDF/document";
 import { SourceOverview } from "../source_ui/SourceOverview";
@@ -19,8 +19,53 @@ type SourceOverviewContent = { markdown: string; citations: { title: string; url
 type InitResult = ({ status: "completed" } & SourceOverviewContent) | { status: "cancelled" };
 type CitationJump = { sourceId: string; pageNumber: number };
 type ExplanationTab = { key: string; initialThread: string | null; threadId: string | null; title: string; autoSend?: ExplanationHandoff };
-type AnnotationSession = { id: string; source: PdfSelection; sourceName: string; range: Range; position: AnnotationPosition; open: boolean; zIndex: number; autoSend?: ExplanationHandoff };
+type AnnotationOwner = { kind: "explanation" | "annotation"; id: string };
+type AnnotationAnchor =
+  | { kind: "pdf"; selection: PdfSelection; range: Range; label: string; quote: string }
+  | { kind: "chat"; owner: AnnotationOwner; messageId: string; role: "user" | "assistant"; start: number; end: number; label: string; quote: string };
+type AnnotationSession = { id: string; anchor: AnnotationAnchor; position: AnnotationPosition; open: boolean; zIndex: number; threadId: string | null; title: string; autoSend?: ExplanationHandoff };
+type AnnotationMarkerGroup = { key: string; ids: string[]; number: number; top: number };
+type PendingAnnotationCleanup = { sessionId: string; threadId?: string };
 const clamp = (value: number) => Math.min(70, Math.max(30, value));
+
+async function deleteChatKitSession(connection: ChatConnection | undefined, sessionId: string, threadId?: string) {
+  if (!connection) throw new Error("聊天服务暂不可用，请重试。");
+  const response = await fetch(connection.url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${connection.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ type: "threads.delete", params: {
+      client_session_id: sessionId,
+      ...(threadId ? { thread_id: threadId } : {}),
+    } }),
+  });
+  if (!response.ok) throw new Error("删除批注对话失败，请重试。");
+}
+
+function annotationTree(sessions: AnnotationSession[], roots: AnnotationSession[]) {
+  const ids = new Set(roots.map((item) => item.id));
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const item of sessions) {
+      if (item.anchor.kind === "chat" && item.anchor.owner.kind === "annotation"
+        && ids.has(item.anchor.owner.id) && !ids.has(item.id)) {
+        ids.add(item.id);
+        changed = true;
+      }
+    }
+  }
+  return sessions.filter((item) => ids.has(item.id));
+}
+
+function annotationDraft(anchor: AnnotationAnchor) {
+  if (anchor.kind === "pdf") {
+    return `请结合以下原文讲解其含义（${anchor.label}）：\n\n“${anchor.quote}”`;
+  }
+  return `请结合以下聊天内容继续讨论（${anchor.label}）：\n\n“${anchor.quote}”`;
+}
 
 export function Reader({ hidden, openSettings, modelSource, defaultModels, defaultReasoningEffort, modelCatalog, reloadModelCatalog, theme }: {
   hidden: boolean;
@@ -43,7 +88,7 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
   const [pdfViewStates, setPdfViewStates] = useState<Record<string, PdfViewState>>({});
   const [parserError, setParserError] = useState("");
   const [parserReady, setParserReady] = useState(false);
-  const [chatkitConnection, setChatkitConnection] = useState<ChatKitConnection>();
+  const [chatkitConnection, setChatkitConnection] = useState<ChatConnection>();
   const [chatStarted, setChatStarted] = useState(false);
   const [connectionError, setConnectionError] = useState("");
   const [chatkitRetry, setChatkitRetry] = useState(0);
@@ -64,14 +109,22 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
   const [initErrors, setInitErrors] = useState<Record<string, string>>({});
   const [pendingTextSelection, setPendingTextSelection] = useState<PdfTextSelection>();
   const [annotations, setAnnotations] = useState<AnnotationSession[]>([]);
+  const [openAnnotationGroup, setOpenAnnotationGroup] = useState<string>();
+  const [confirmAnnotationDeletion, setConfirmAnnotationDeletion] = useState<string>();
+  const [deletingAnnotationId, setDeletingAnnotationId] = useState<string>();
+  const [annotationDeleteError, setAnnotationDeleteError] = useState("");
+  const [pendingAnnotationCleanup, setPendingAnnotationCleanup] = useState<PendingAnnotationCleanup[]>([]);
+  const [retryingAnnotationCleanup, setRetryingAnnotationCleanup] = useState(false);
   const annotationSessionsRef = useRef(annotations);
   annotationSessionsRef.current = annotations;
   const [bodySize, setBodySize] = useState({ width: 0, height: 0 });
   const [anchorLayoutVersion, setAnchorLayoutVersion] = useState(0);
   const annotationZ = useRef(24);
+  const removingSourceId = useRef<string | undefined>(undefined);
   const batchInitialization = useRef(false);
   const batchCanceled = useRef(false);
-  const deletingExplanationRef = useRef(false);
+  const deletingExplanationKeyRef = useRef<string | undefined>(undefined);
+  const retiringAnnotationIds = useRef(new Set<string>());
   const activeExplanationTabKeyRef = useRef(activeExplanationTabKey);
   activeExplanationTabKeyRef.current = activeExplanationTabKey;
   const layout = useRef<HTMLDivElement>(null);
@@ -129,7 +182,7 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
   useEffect(() => {
     let active = true;
     setConnectionError("");
-    void call<ChatKitConnection>("get_chatkit_connection").then((connection) => {
+    void call<ChatConnection>("get_chatkit_connection").then((connection) => {
       if (active) setChatkitConnection(connection);
     }).catch((err) => {
       if (active) setConnectionError(errorMessage(err));
@@ -167,20 +220,7 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
     });
   }, []);
 
-  const resetExplanationThread = useCallback((key: string) => {
-    const preservedKey = crypto.randomUUID();
-    setExplanationTabs((current) => {
-      const tab = current.find((item) => item.key === key);
-      if (!tab) return current;
-      const updated = current.map((item) => item.key === key
-        ? { ...item, threadId: null, title: "新对话", autoSend: undefined }
-        : item);
-      if (!tab.threadId || current.some((item) => item.key !== key && item.threadId === tab.threadId)) return updated;
-      return [...updated, { ...tab, key: preservedKey, initialThread: tab.threadId, autoSend: undefined }];
-    });
-  }, []);
-
-  const updateExplanationThreads = useCallback((key: string, threadId: string, threads: ChatKitThreadSummary[]) => {
+  const updateExplanationThreads = useCallback((key: string, threadId: string, threads: ChatThreadSummary[]) => {
     const title = threads.find((thread) => thread.id === threadId)?.title;
     if (!title) return;
     setExplanationTabs((current) => current.map((tab) =>
@@ -188,26 +228,28 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
   }, []);
 
   async function removeExplanationThread(key: string) {
-    if (deletingExplanationRef.current) return;
+    if (deletingExplanationKeyRef.current) return;
     const tab = explanationTabs.find((item) => item.key === key);
     if (!tab) return;
     setConfirmExplanationRemoval(undefined);
     setExplanationDeleteError("");
-    deletingExplanationRef.current = true;
+    deletingExplanationKeyRef.current = key;
     setDeletingExplanationKey(key);
+    const currentAnnotations = annotationSessionsRef.current;
+    const roots = currentAnnotations.filter((item) => item.anchor.kind === "chat"
+      && item.anchor.owner.kind === "explanation" && item.anchor.owner.id === key);
+    const dependentAnnotations = annotationTree(currentAnnotations, roots);
+    const dependentIds = new Set(dependentAnnotations.map((item) => item.id));
+    retiringAnnotationIds.current = new Set([...retiringAnnotationIds.current, ...dependentIds]);
     try {
-      if (tab.threadId) {
-        if (!chatkitConnection) throw new Error("聊天服务暂不可用，请重试。");
-        const response = await fetch(chatkitConnection.url, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${chatkitConnection.token}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ type: "threads.delete", params: { thread_id: tab.threadId } }),
-        });
-        if (!response.ok) throw new Error("删除对话失败，请重试。");
+      await deleteChatKitSession(chatkitConnection, key, tab.threadId ?? undefined);
+      setAnnotations((current) => current.filter((item) => !dependentIds.has(item.id)));
+      const cleanupFailures: PendingAnnotationCleanup[] = [];
+      for (const annotation of dependentAnnotations) {
+        try { await deleteChatKitSession(chatkitConnection, annotation.id, annotation.threadId ?? undefined); }
+        catch { cleanupFailures.push({ sessionId: annotation.id, threadId: annotation.threadId ?? undefined }); }
       }
+      if (cleanupFailures.length) setPendingAnnotationCleanup((current) => [...current, ...cleanupFailures]);
 
       const index = explanationTabs.findIndex((item) => item.key === key);
       const replacement = { key: crypto.randomUUID(), initialThread: null, threadId: null, title: "新对话" };
@@ -228,7 +270,10 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
     } catch (error) {
       setExplanationDeleteError(error instanceof Error ? error.message : errorMessage(error));
     } finally {
-      deletingExplanationRef.current = false;
+      const remaining = new Set(retiringAnnotationIds.current);
+      dependentIds.forEach((id) => remaining.delete(id));
+      retiringAnnotationIds.current = remaining;
+      deletingExplanationKeyRef.current = undefined;
       setDeletingExplanationKey(undefined);
     }
   }
@@ -305,7 +350,13 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
 
   async function removeSource(id: string) {
     const target = sources.find((source) => source.id === id);
-    if (!target || busy || initializingSourceId) return;
+    if (!target || busy || initializingSourceId || retryingAnnotationCleanup) return;
+    removingSourceId.current = id;
+    const currentAnnotations = annotationSessionsRef.current;
+    const roots = currentAnnotations.filter((item) => item.anchor.kind === "pdf" && item.anchor.selection.sourceId === id);
+    const targetAnnotations = annotationTree(currentAnnotations, roots);
+    const removedAnnotationIds = new Set(targetAnnotations.map((item) => item.id));
+    retiringAnnotationIds.current = new Set([...retiringAnnotationIds.current, ...removedAnnotationIds]);
     setConfirmRemoval(undefined);
     setBusy(true);
     setErrors([]);
@@ -318,15 +369,47 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
       setPdfViewStates((current) => { const next = { ...current }; delete next[id]; return next; });
       setOverviews((current) => { const next = { ...current }; delete next[id]; return next; });
       setInitErrors((current) => { const next = { ...current }; delete next[id]; return next; });
-      setAnnotations((current) => current.filter((item) => item.source.sourceId !== id));
+      setAnnotations((current) => current.filter((item) => !removedAnnotationIds.has(item.id)));
       setPendingTextSelection((current) => current?.selection.sourceId === id ? undefined : current);
       if (overviewSourceId === id) setOverviewSourceId(undefined);
       setActiveId((currentId) => currentId === id ? remaining[Math.min(index, remaining.length - 1)]?.id : currentId);
+      const cleanupFailures: PendingAnnotationCleanup[] = [];
+      for (const annotation of targetAnnotations) {
+        try {
+          await deleteChatKitSession(chatkitConnection, annotation.id, annotation.threadId ?? undefined);
+        } catch {
+          cleanupFailures.push({ sessionId: annotation.id, threadId: annotation.threadId ?? undefined });
+        }
+      }
+      if (cleanupFailures.length) setPendingAnnotationCleanup((current) => [...current, ...cleanupFailures]);
     } catch (err) {
       setErrors([errorMessage(err)]);
     } finally {
+      const remainingRetiring = new Set(retiringAnnotationIds.current);
+      removedAnnotationIds.forEach((annotationId) => remainingRetiring.delete(annotationId));
+      retiringAnnotationIds.current = remainingRetiring;
+      if (removingSourceId.current === id) removingSourceId.current = undefined;
       setBusy(false);
     }
+  }
+
+  async function retryAnnotationCleanup() {
+    if (retryingAnnotationCleanup || !pendingAnnotationCleanup.length) return;
+    setRetryingAnnotationCleanup(true);
+    const failures: PendingAnnotationCleanup[] = [];
+    const attemptedIds = new Set(pendingAnnotationCleanup.map((pending) => pending.sessionId));
+    for (const pending of pendingAnnotationCleanup) {
+      try {
+        await deleteChatKitSession(chatkitConnection, pending.sessionId, pending.threadId);
+      } catch {
+        failures.push(pending);
+      }
+    }
+    setPendingAnnotationCleanup((current) => [
+      ...current.filter((pending) => !attemptedIds.has(pending.sessionId)),
+      ...failures,
+    ]);
+    setRetryingAnnotationCleanup(false);
   }
 
   async function initializeSource(source: Source): Promise<boolean> {
@@ -370,10 +453,11 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
     }
   }
 
-  const openCitation = useCallback((entity: Entity) => {
-    const sourceId = entity.data?.sourceId;
-    const pageNumber = Number(entity.data?.pageNumber);
-    if (!sourceId || !sources.some((source) => source.id === sourceId) || !Number.isInteger(pageNumber) || pageNumber < 1) return;
+  const openCitation = useCallback((target: ChatCitationTarget) => {
+    if (target.type !== "entity") return;
+    const sourceId = target.data?.sourceId;
+    const pageNumber = Number(target.data?.pageNumber);
+    if (typeof sourceId !== "string" || !sources.some((source) => source.id === sourceId) || !Number.isInteger(pageNumber) || pageNumber < 1) return;
     setOverviewSourceId(undefined);
     setCitationJump({ sourceId, pageNumber });
     setActiveId(sourceId);
@@ -383,59 +467,94 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
     setCitationJump((current) => current?.sourceId === sourceId ? undefined : current);
   }, []);
 
-  const createAnnotation = useCallback((source: PdfSelection, range: Range, autoSend?: ExplanationHandoff) => {
+  const createAnnotation = useCallback((anchor: AnnotationAnchor, bounds: { left: number; top: number; right: number; bottom: number }, autoSend?: ExplanationHandoff) => {
+    if (anchor.kind === "pdf" && removingSourceId.current === anchor.selection.sourceId) return;
     const body = readerBody.current?.getBoundingClientRect();
     if (!body) return;
     const width = Math.min(460, body.width);
     const height = Math.min(570, body.height);
-    const rangeRect = range.startContainer.isConnected ? range.getBoundingClientRect() : null;
-    const selectedRight = rangeRect?.right ?? body.left + body.width / 2;
-    const selectedTop = rangeRect?.top ?? body.top + 40;
+    const selectedRight = bounds.right || body.left + body.width / 2;
+    const selectedTop = bounds.top || body.top + 40;
     const left = selectedRight > body.left + body.width / 2
-      ? (rangeRect?.left ?? body.left + body.width / 2) - width - 12
+      ? (bounds.left || body.left + body.width / 2) - width - 12
       : selectedRight + 12;
     const session: AnnotationSession = {
-      id: crypto.randomUUID(), source, sourceName: sources.find((item) => item.id === source.sourceId)?.name ?? "当前 PDF", range,
+      id: crypto.randomUUID(), anchor,
       position: {
         left: Math.max(0, Math.min(body.width - width, left - body.left)),
         top: Math.max(0, Math.min(body.height - height, selectedTop - body.top - 32)),
         width, height,
       },
-      open: true, zIndex: ++annotationZ.current, autoSend,
+      open: true, zIndex: ++annotationZ.current, threadId: null, title: "", autoSend,
     };
     setAnnotations((current) => [...current, session]);
-  }, [sources]);
+  }, []);
+
+  const createChatAnnotation = useCallback((owner: AnnotationOwner, selection: ChatTextSelection) => {
+    if (retiringAnnotationIds.current.has(owner.id)
+      || (owner.kind === "explanation" && deletingExplanationKeyRef.current === owner.id)) return;
+    const roleLabel = selection.role === "user" ? "用户消息" : "OpenRead 回复";
+    const label = `${owner.kind === "explanation" ? "Explanation" : "批注讨论"} · ${roleLabel}`;
+    createAnnotation({ kind: "chat", owner, messageId: selection.messageId, role: selection.role,
+      start: selection.start, end: selection.end, quote: selection.quote, label }, selection.bounds);
+  }, [createAnnotation]);
+
+  const chatMarksFor = (owner: AnnotationOwner): ChatAnnotationMark[] => annotations.flatMap((item) => {
+    const anchor = item.anchor;
+    if (item.open || anchor.kind !== "chat" || anchor.owner.kind !== owner.kind || anchor.owner.id !== owner.id) return [];
+    return [{ id: item.id, messageId: anchor.messageId, start: anchor.start, end: anchor.end, quote: anchor.quote, title: item.title }];
+  });
+
+  const annotationMarks = useMemo<PdfAnnotationMark[]>(() => annotations
+    .filter((item) => !item.open && item.anchor.kind === "pdf" && item.anchor.selection.sourceId === activeId)
+    .map((item) => item.anchor.kind === "pdf" ? ({ id: item.id, selection: item.anchor.selection }) : undefined)
+    .filter((item): item is PdfAnnotationMark => !!item), [activeId, annotations]);
 
   const annotationMarkers = useMemo(() => {
     const body = readerBody.current?.getBoundingClientRect();
     const scroll = layout.current?.querySelector<HTMLElement>(".pdf-scroll");
     if (!body || !scroll || !activeId || overviewSourceId === activeId) return [];
     const viewport = scroll.getBoundingClientRect();
-    const markers: { id: string; number: number; sourceId: string; pageNumber: number; rawTop: number }[] = [];
-    annotations.forEach((item, index) => {
-      if (item.source.sourceId !== activeId) return;
-      const liveRect = item.range.startContainer.isConnected ? item.range.getBoundingClientRect() : undefined;
-      const rect = liveRect?.width && liveRect.height ? liveRect : pdfSelectionClientRect(item.source);
+    const markers: { id: string; rawTop: number }[] = [];
+    annotations.forEach((item) => {
+      if (item.open || item.anchor.kind !== "pdf" || item.anchor.selection.sourceId !== activeId) return;
+      const liveRect = item.anchor.range.startContainer.isConnected ? item.anchor.range.getBoundingClientRect() : undefined;
+      const rect = liveRect?.width && liveRect.height ? liveRect : pdfSelectionClientRect(item.anchor.selection);
       if (!rect || !rect.width || !rect.height) return;
       if (rect.right <= viewport.left || rect.left >= viewport.right || rect.bottom <= viewport.top || rect.top >= viewport.bottom) return;
-      markers.push({ id: item.id, number: index + 1, sourceId: item.source.sourceId, pageNumber: item.source.pageNumber,
-        rawTop: Math.max(0, Math.min(body.height - 30, rect.top - body.top + rect.height / 2 - 15)) });
+      markers.push({ id: item.id,
+        rawTop: Math.max(0, Math.min(body.height - 29, rect.top - body.top + rect.height / 2 - 14.5)) });
     });
-    const positioned: { marker: typeof markers[number]; top: number }[] = [];
-    const maxTop = Math.max(0, body.height - 29);
-    for (const marker of [...markers].sort((a, b) => a.rawTop - b.rawTop)) {
-      let top = marker.rawTop;
-      const occupied = (candidate: number) => positioned.some((item) => Math.abs(item.top - candidate) < 29);
-      while (occupied(top) && top + 29 <= maxTop) top += 29;
-      if (occupied(top)) {
-        top = marker.rawTop;
-        while (occupied(top) && top - 29 >= 0) top -= 29;
+    const groups: { ids: string[]; sum: number; lastTop: number }[] = [];
+    for (const marker of markers.sort((a, b) => a.rawTop - b.rawTop)) {
+      const previous = groups.at(-1);
+      if (previous && marker.rawTop - previous.lastTop < 29) {
+        previous.ids.push(marker.id);
+        previous.sum += marker.rawTop;
+        previous.lastTop = marker.rawTop;
+      } else {
+        groups.push({ ids: [marker.id], sum: marker.rawTop, lastTop: marker.rawTop });
       }
-      positioned.push({ marker, top });
     }
-    return positioned.sort((a, b) => a.marker.number - b.marker.number)
-      .map(({ marker, top }) => ({ id: marker.id, number: marker.number, top }));
+    const maxTop = Math.max(0, body.height - 29);
+    return groups.map((group) => {
+      const top = Math.max(0, Math.min(maxTop, group.sum / group.ids.length));
+      return { key: group.ids.join("|"), ids: group.ids, number: group.ids.length, top };
+    });
   }, [activeId, anchorLayoutVersion, annotations, overviewSourceId]);
+
+  const activeAnnotationGroup = annotationMarkers.find((group) => group.key === openAnnotationGroup);
+  useEffect(() => {
+    if (openAnnotationGroup && !activeAnnotationGroup) setOpenAnnotationGroup(undefined);
+  }, [activeAnnotationGroup, openAnnotationGroup]);
+  useEffect(() => {
+    if (!openAnnotationGroup) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpenAnnotationGroup(undefined);
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [openAnnotationGroup]);
 
   const repositionAnnotation = useCallback((id: string, position: AnnotationPosition) => {
     setAnnotations((current) => current.map((item) => item.id === id ? { ...item, position } : item));
@@ -448,23 +567,60 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
     setAnnotations((current) => current.map((item) => item.id === id ? { ...item, zIndex } : item));
   }, []);
   const openAnnotation = useCallback((id: string) => {
+    if (retiringAnnotationIds.current.has(id)) return;
     const zIndex = ++annotationZ.current;
+    setOpenAnnotationGroup(undefined);
     setAnnotations((current) => current.map((item) => item.id === id ? { ...item, open: true, zIndex } : item));
   }, []);
+  const deleteAnnotation = useCallback(async (id: string) => {
+    if (deletingAnnotationId) return;
+    const currentAnnotations = annotationSessionsRef.current;
+    const item = currentAnnotations.find((annotation) => annotation.id === id);
+    if (!item) { setConfirmAnnotationDeletion(undefined); return; }
+    const descendants = annotationTree(currentAnnotations, [item]).filter((annotation) => annotation.id !== id);
+    const removedIds = new Set([id, ...descendants.map((annotation) => annotation.id)]);
+    retiringAnnotationIds.current = new Set([...retiringAnnotationIds.current, ...removedIds]);
+    setDeletingAnnotationId(id);
+    setAnnotationDeleteError("");
+    try {
+      await deleteChatKitSession(chatkitConnection, item.id, item.threadId ?? undefined);
+      setAnnotations((current) => current.filter((annotation) => !removedIds.has(annotation.id)));
+      const cleanupFailures: PendingAnnotationCleanup[] = [];
+      for (const descendant of descendants) {
+        try { await deleteChatKitSession(chatkitConnection, descendant.id, descendant.threadId ?? undefined); }
+        catch { cleanupFailures.push({ sessionId: descendant.id, threadId: descendant.threadId ?? undefined }); }
+      }
+      if (cleanupFailures.length) setPendingAnnotationCleanup((current) => [...current, ...cleanupFailures]);
+      setOpenAnnotationGroup(undefined);
+      setConfirmAnnotationDeletion(undefined);
+    } catch (error) {
+      setAnnotationDeleteError(errorMessage(error));
+    } finally {
+      const remaining = new Set(retiringAnnotationIds.current);
+      removedIds.forEach((annotationId) => remaining.delete(annotationId));
+      retiringAnnotationIds.current = remaining;
+      setDeletingAnnotationId(undefined);
+    }
+  }, [chatkitConnection, deletingAnnotationId]);
   const refreshAnnotationAnchors = useCallback(() => setAnchorLayoutVersion((version) => version + 1), []);
   const handoffAnnotation = useCallback((id: string, handoff: ExplanationHandoff) => {
+    if (retiringAnnotationIds.current.has(id)) return;
     const item = annotationSessionsRef.current.find((annotation) => annotation.id === id);
-    setAnnotations((current) => current.map((annotation) => annotation.id === id ? { ...annotation, open: false } : annotation));
-    if (item) createAnnotation(item.source, item.range, handoff);
-  }, [createAnnotation]);
+    if (!item || (item.anchor.kind === "pdf" && removingSourceId.current === item.anchor.selection.sourceId)) return;
+    const replacement: AnnotationSession = { ...item, id: crypto.randomUUID(), position: { ...item.position }, open: true,
+      zIndex: ++annotationZ.current, threadId: null, title: "", autoSend: handoff };
+    setAnnotations((current) => [...current.map((annotation) => annotation.id === id ? { ...annotation, open: false } : annotation), replacement]);
+  }, []);
   const updateAnnotationThread = useCallback((id: string, _tabKey: string, threadId: string | null) => {
-    if (!threadId) return;
-    setAnnotations((current) => current.map((item) => item.id === id ? { ...item, autoSend: undefined } : item));
+    setAnnotations((current) => current.map((item) => item.id === id ? {
+      ...item, threadId, title: threadId ? item.title : "", autoSend: threadId ? undefined : item.autoSend,
+    } : item));
   }, []);
-  const resetAnnotationThread = useCallback((id: string) => {
-    setAnnotations((current) => current.map((item) => item.id === id ? { ...item, autoSend: undefined } : item));
+  const updateAnnotationThreads = useCallback((id: string, _tabKey: string, threadId: string, threads: ChatThreadSummary[]) => {
+    const title = threads.find((thread) => thread.id === threadId)?.title?.trim();
+    if (!title) return;
+    setAnnotations((current) => current.map((item) => item.id === id && item.threadId === threadId ? { ...item, title } : item));
   }, []);
-  const ignoreAnnotationThreads = useCallback((_id: string, _tabKey: string, _threadId: string, _threads: ChatKitThreadSummary[]) => {}, []);
 
   function resize(event: PointerEvent<HTMLDivElement>) {
     if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
@@ -477,7 +633,7 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
 
   return <main className="reader" hidden={hidden}>
     <header className="topbar">
-      <button className="reader-brand" onClick={() => { setMenuOpen(false); openSettings(); }} disabled={!!initializingSourceId} aria-label="OpenRead 设置" title="设置">
+      <button className="reader-brand" onClick={() => { setMenuOpen(false); openSettings(); }} aria-label="OpenRead 设置" title="设置">
         <span className="reader-brand-mark" aria-hidden="true">
           <img className="brand-mark-light" src={new URL("./assets/openread-logo.png", import.meta.url).href} alt="" />
           <img className="brand-mark-dark" src={new URL("./assets/openread-logo-dark.png", import.meta.url).href} alt="" />
@@ -491,16 +647,41 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
     </header>
     <div className="reader-body" ref={readerBody} onPointerDownCapture={(event) => {
       const target = event.target;
+      if (target instanceof Element && !target.closest(".annotation-group-popover, .annotation-marker")) setOpenAnnotationGroup(undefined);
       if (target instanceof Element && !target.closest(".pdf-scroll, .selection-action")) setPendingTextSelection(undefined);
     }}>
       <aside className="annotation-gutter" aria-label="批注标记">
         {annotationMarkers.map((marker) => {
-          const item = annotations.find((annotation) => annotation.id === marker.id);
-          return <button key={marker.id} className="annotation-marker" style={{ top: marker.top }}
-            aria-label={`打开批注 ${marker.number}`} title={`打开批注 ${marker.number}`}
-            onClick={() => item && openAnnotation(item.id)}><span className="annotation-marker-number">{marker.number}</span></button>;
+          const label = marker.number === 1 ? "打开批注" : `查看 ${marker.number} 条批注`;
+          return <button key={marker.key} className="annotation-marker" style={{ top: marker.top }}
+            aria-label={label} title={label} aria-expanded={marker.ids.length > 1 && openAnnotationGroup === marker.key}
+            onClick={() => marker.ids.length === 1
+              ? openAnnotation(marker.ids[0])
+              : setOpenAnnotationGroup((current) => current === marker.key ? undefined : marker.key)}>
+            <span className="annotation-marker-number">{marker.number}</span>
+          </button>;
         })}
       </aside>
+      {activeAnnotationGroup && <div className="annotation-group-popover" role="dialog" aria-label={`${activeAnnotationGroup.ids.length} 条批注讨论`}
+        style={{ zIndex: annotationZ.current + 1, left: Math.max(8, Math.min(50, bodySize.width - 290)), top: Math.max(8, Math.min(bodySize.height - 240, activeAnnotationGroup.top - 8)) }}>
+        <div className="annotation-group-heading">
+          <strong>{activeAnnotationGroup.ids.length} 条讨论</strong>
+          <button className="quiet" aria-label="关闭讨论列表" onClick={() => setOpenAnnotationGroup(undefined)}>×</button>
+        </div>
+        <div className="annotation-group-items">
+          {activeAnnotationGroup.ids.map((id) => {
+            const item = annotations.find((annotation) => annotation.id === id);
+            if (!item) return null;
+            return <button key={id} className="annotation-group-item" onClick={() => openAnnotation(id)}>
+              <span className="annotation-group-copy">
+                {item.title && <strong>{item.title}</strong>}
+                <span>{item.anchor.quote}</span>
+              </span>
+              <small>{item.anchor.label}</small>
+            </button>;
+          })}
+        </div>
+      </div>}
       <div className="reader-layout" ref={layout} style={{ gridTemplateColumns: `minmax(0, ${split}fr) 9px minmax(0, ${100 - split}fr)` }}>
       <section className="pane" aria-label="Source">
         <div className="pane-heading"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 2.5h7l3.5 3.5v11.5H5zM12 2.5V6h3.5M7.5 9h6M7.5 12h6" /></svg><strong>Source</strong></div>
@@ -522,9 +703,16 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
         {errors.length > 0 && <ul className="source-errors error" role="alert">
           {errors.map((error, index) => <li key={index}>{error}</li>)}
         </ul>}
+        {pendingAnnotationCleanup.length > 0 && <div className="annotation-cleanup-notice" role="alert">
+          <span>文档已移除，{pendingAnnotationCleanup.length} 条批注对话暂未清理。</span>
+          <button disabled={retryingAnnotationCleanup || busy} onClick={() => void retryAnnotationCleanup()}>
+            {retryingAnnotationCleanup ? "正在重试…" : "重试清理"}
+          </button>
+        </div>}
         {active ? <>
           <div className="pdf-viewer-shell" hidden={overviewSourceId === active.id}>
             <PdfViewer key={active.id} sourceId={active.id} name={active.name} state={pdfViewStates[active.id] ?? { page: 1, zoom: 1, fitWidth: 0 }}
+              annotationMarks={annotationMarks}
               onState={(state) => {
                 setPdfViewStates((current) => ({ ...current, [active.id]: state }));
                 setPendingTextSelection(undefined);
@@ -582,41 +770,35 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
           <button className="quiet add" onClick={() => createExplanationTab()} title="新建 Explanation 对话" aria-label="新建 Explanation 对话">＋</button>
         </div>
         {explanationDeleteError && <p className="error explanation-delete-error" role="alert">{explanationDeleteError}</p>}
-        {chatStarted && chatkitConnection ? <div className="chatkit-container">
-          {modelSource === "chatgpt" && <label className="chat-effort-control">
-            思考强度
-            <select value={chatReasoningEffort} onChange={(event) => setChatReasoningEffort(event.currentTarget.value as ReasoningEffort)}>
-              <option value="auto">自动</option>
-              <option value="low">低</option>
-              <option value="medium">中</option>
-              <option value="high">高</option>
-            </select>
-          </label>}
+        {chatStarted && chatkitConnection ? <div className="chat-container">
           <div className="explanation-chat-sessions">
             {explanationTabs.map((tab) => <div key={tab.key} className="explanation-chat-session" hidden={tab.key !== activeExplanationTabKey}>
-              <ChatKitChat connection={chatkitConnection} models={chatModels} defaultPreferenceKey={defaultModel?.preferenceKey}
-                modelSource={modelSource} reasoningEffort={chatReasoningEffort} theme={theme} tabKey={tab.key}
+              <ChatSession connection={chatkitConnection} models={chatModels} defaultPreferenceKey={defaultModel?.preferenceKey}
+                modelSource={modelSource} reasoningEffort={chatReasoningEffort} onReasoningEffortChange={setChatReasoningEffort}
+                theme={theme} tabKey={tab.key} annotationMarks={chatMarksFor({ kind: "explanation", id: tab.key })}
                 initialThread={tab.initialThread} autoSend={tab.autoSend} onCitationClick={openCitation}
-                onHandoff={createExplanationTab} onThreadIdChange={updateExplanationThreadId}
-                onThreadReset={resetExplanationThread} onThreadsChange={updateExplanationThreads} />
+                onCreateAnnotation={(selection) => createChatAnnotation({ kind: "explanation", id: tab.key }, selection)}
+                onOpenAnnotation={openAnnotation}
+                onHandoff={createExplanationTab} onRetryHandoff={createExplanationTab}
+                onThreadIdChange={updateExplanationThreadId} onThreadsChange={updateExplanationThreads} />
             </div>)}
           </div>
-          {(chatModelsLoading || connectionError || chatModelsError || chatModels.length === 0) && <div className="chatkit-banner" role={connectionError || chatModelsError ? "alert" : "status"}>
+          {(chatModelsLoading || connectionError || chatModelsError || chatModels.length === 0) && <div className="chat-status-banner" role={connectionError || chatModelsError ? "alert" : "status"}>
             {connectionError || chatModelsError ? <>
               <span>{connectionError || chatModelsError}</span>
               <button onClick={() => { setChatkitRetry((current) => current + 1); void reloadModelCatalog(modelSource); }}>重试</button>
             </> : chatModelsLoading ? <span>正在更新可用模型…</span> : <>
               <span>当前没有可用模型。请检查 API 服务商或 ChatGPT 账号设置。</span>
-              <button onClick={openSettings} disabled={!!initializingSourceId}>打开设置</button>
+              <button onClick={openSettings}>打开设置</button>
             </>}
           </div>}
-        </div> : chatModelsLoading || (!chatkitConnection && !connectionError) ? <div className="chatkit-state" role="status">正在准备聊天…</div> :
-          connectionError || chatModelsError ? <div className="chatkit-state" role="alert">
+        </div> : chatModelsLoading || (!chatkitConnection && !connectionError) ? <div className="chat-state" role="status">正在准备聊天…</div> :
+          connectionError || chatModelsError ? <div className="chat-state" role="alert">
             <p>{connectionError || chatModelsError}</p>
             <button onClick={() => { setChatkitRetry((current) => current + 1); void reloadModelCatalog(modelSource); }}>重试</button>
-          </div> : <div className="chatkit-state">
+          </div> : <div className="chat-state">
             <p>当前没有可用模型。请先配置 API 服务商，或连接有额度权限的 ChatGPT 账号。</p>
-              <button onClick={openSettings} disabled={!!initializingSourceId}>打开设置</button>
+              <button onClick={openSettings}>打开设置</button>
           </div>}
       </section>
       </div>
@@ -624,18 +806,28 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
         left: Math.max(8, Math.min(bodySize.width - 172, pendingTextSelection.bounds.left - (readerBody.current?.getBoundingClientRect().left ?? 0))),
         top: Math.max(8, pendingTextSelection.bounds.top - (readerBody.current?.getBoundingClientRect().top ?? 0) - 38),
       }} disabled={!chatStarted || !chatkitConnection || chatModels.length === 0}
-        onClick={() => { createAnnotation(pendingTextSelection.selection, pendingTextSelection.range); setPendingTextSelection(undefined); }}>
+        onClick={() => {
+          const selection = pendingTextSelection.selection;
+          const label = `${sources.find((source) => source.id === selection.sourceId)?.name ?? "当前 PDF"} · 第 ${selection.pageNumber} 页`;
+          createAnnotation({ kind: "pdf", selection, range: pendingTextSelection.range, quote: selection.text, label }, pendingTextSelection.bounds);
+          setPendingTextSelection(undefined);
+        }}>
         向 OpenRead 提问
       </button>}
       {chatStarted && chatkitConnection && annotations.map((item, index) => <AnnotationWindow key={item.id} id={item.id}
-        number={index + 1} source={item.source} sourceName={item.sourceName} position={item.position} bounds={bodySize} open={item.open}
+        number={index + 1} quote={item.anchor.quote} anchorLabel={item.anchor.label} position={item.position} bounds={bodySize} open={item.open}
         zIndex={item.zIndex} onFocus={raiseAnnotation}
         connection={chatkitConnection} models={chatModels} defaultPreferenceKey={defaultModel?.preferenceKey}
-        modelSource={modelSource} reasoningEffort={chatReasoningEffort} theme={theme}
-        initialDraft={item.autoSend ? undefined : `请结合以下原文讲解其含义（${item.sourceName}，第 ${item.source.pageNumber} 页）：\n\n“${item.source.text}”`}
+        modelSource={modelSource} reasoningEffort={chatReasoningEffort} onReasoningEffortChange={setChatReasoningEffort} theme={theme}
+        annotationMarks={chatMarksFor({ kind: "annotation", id: item.id })}
+        onCreateAnnotation={(selection) => createChatAnnotation({ kind: "annotation", id: item.id }, selection)}
+        onOpenAnnotation={openAnnotation}
+        initialDraft={item.autoSend ? undefined : annotationDraft(item.anchor)}
         autoSend={item.autoSend} onPositionChange={repositionAnnotation} onClose={closeAnnotation}
-        onHandoff={handoffAnnotation} onThreadIdChange={updateAnnotationThread} onThreadReset={resetAnnotationThread}
-        onThreadsChange={ignoreAnnotationThreads} onCitationClick={openCitation} />)}
+        onDelete={(id) => { setAnnotationDeleteError(""); setConfirmAnnotationDeletion(id); }}
+        onHandoff={handoffAnnotation} onRetryHandoff={handoffAnnotation}
+        onThreadIdChange={updateAnnotationThread}
+        onThreadsChange={updateAnnotationThreads} onCitationClick={openCitation} />)}
     </div>
     {confirmRemoval && pendingRemoval && <Confirm message={`移除「${pendingRemoval.name}」？原文件会保留。`}
       action="移除" cancel={() => setConfirmRemoval(undefined)} confirm={() => void removeSource(confirmRemoval)} />}
@@ -643,6 +835,12 @@ export function Reader({ hidden, openSettings, modelSource, defaultModels, defau
       message="删除后无法找回该对话以及相关的批注，确定要删除吗？"
       action="删除" cancel={() => setConfirmExplanationRemoval(undefined)}
       confirm={() => void removeExplanationThread(confirmExplanationRemoval)} />}
+    {confirmAnnotationDeletion && <Confirm
+      message="删除后将移除原文标记和这段批注讨论，无法恢复。确定删除吗？"
+      action={deletingAnnotationId === confirmAnnotationDeletion ? "正在删除…" : "删除批注"}
+      busy={deletingAnnotationId === confirmAnnotationDeletion} error={annotationDeleteError}
+      cancel={() => { setConfirmAnnotationDeletion(undefined); setAnnotationDeleteError(""); }}
+      confirm={() => void deleteAnnotation(confirmAnnotationDeletion)} />}
     {initializationPrompt && <Confirm className="source-initial-prompt"
       message="如果不进行 Source 初始化，可能影响 Explanation 的体验。是否对本次导入的所有 Source 进行初始化？"
       action="是" cancelLabel="否" cancel={() => setInitializationPrompt(undefined)}

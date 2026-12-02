@@ -1,28 +1,22 @@
 # 共用 Chat UI
 
-`agent_ui/chat_ui/` 使用 ChatKit React 呈现 Agent 对话，管理模型选择、输入、流式消息和确认操作。每个对话 Agent 管理自己的 loop；前端按共享的 ChatKit 事件契约呈现内容。
+`agent_ui/chat_ui/` 提供 Explanation 与 Annotation 共用的 OpenRead 聊天界面。页面由本机 React/WebView DOM 渲染，消息文字可选中；目录不加载 ChatKit 前端组件、远端脚本或 iframe。
 
-## 文件职责和接口
+## 组件与调用
 
-- `ChatKitChat.tsx` 创建 ChatKit React 入口，取得本机服务地址和每次启动生成的 Bearer token，传递选中模型路由 ID和 ChatGPT 思考强度。请求只向 Rust 本机 ChatKit 服务发送。
-- `chatkit.css` 设置 ChatKit 容器样式和临时 Activity 呈现。
-- 后端事件及双阶段显示约定见 [Agent README](../../../backend/agent/README.md)，本机协议和凭据边界见后端 `agent/chatkit.rs`。
+- `ChatSession.tsx` 管理一条运行期会话、历史消息、SSE 状态、取消、模型调用和 thread 生命周期。它通过本机 Bearer 连接调用后端现有的 ChatKit 兼容 HTTP/SSE 接口；React 组件不依赖 ChatKit SDK。
+- `chatTransport.ts` 负责本机请求头、用户输入格式、SSE 分帧和 thread 列表解析；`chatTypes.ts` 定义组件间共用的消息、引用、选区及回调数据。
+- `ChatMessageList.tsx`、`ChatMessageView.tsx`、`ChatWelcome.tsx` 分别负责消息列表、单条消息与空状态。用户消息显示气泡，助手正文使用 Markdown/GFM/KaTeX 正常排版；引用锚点在正文对应位置显示并交由 Reader 跳转。
+- `ChatComposer.tsx` 提供主题化输入框、模型选择、ChatGPT 思考强度、发送和停止。`AgentActivity.tsx` 用浅灰状态行呈现公开 Activity、工具调用及思考/重连状态。
+- `chat.css` 只负责聊天和消息组件的排版与主题色，不承载会话状态或后端业务。
+- `app_ui/Reader` 为每个 Explanation 标签挂载一个 `ChatSession`。`annotation_ui/AnnotationWindow.tsx` 只负责批注浮窗，并组合相同聊天组件。隐藏标签和收起的浮窗保持挂载，使后台生成继续。
 
-ChatGPT 与 API 服务商共用同一聊天入口。模型列表和不透明路由 ID 由本机后端提供。Source 初始化使用各渠道默认模型，不属于聊天组件的对话流程。
+## 交互与边界
 
-## 当前交互
+- 聊天输入、用户气泡和助手正文按应用白、黑、暖黄和系统主题呈现。空会话显示 OpenRead 标志和“今天能为你做些什么？”。
+- 可在用户或助手消息内选中文字并打开“向 OpenRead 提问”。Reader 以 thread key、消息 ID、角色和消息文本偏移保存运行期锚点；关闭后在原消息显示可恢复标记，邻近标记合并为数量气泡和讨论列表。
+- 消息正文中的 Source 引用可跳回 PDF 页；网页引用和 Markdown 外链只允许通过本机 `open_external_url` 打开 HTTP(S)。原始 HTML 不执行。
+- 前端调用沿用本机 `agent/chatkit.rs` 的线程、SSE、取消、确认和删除协议。模型路由与 Agent loop 不改变；用户主动发送的内容仍按当前模型路由提交给对应服务商。Thread、消息、批注和锚点都仅保存在当前运行期。
+- 不支持附件、语音输入或跨运行期聊天持久化。Annotation 目前仍临时调用 Explanation 后端，独立 Annotation Agent 尚未实现。
 
-- ChatGPT 默认思考强度可在设置中选择，也可在聊天框调整。自动模式不发送 `reasoning.effort`；API Key 路由隐藏此选项。
-- `Activity` 用于阶段 1 的公开取材文字、搜索进度和实际工具状态，不写进助手正文或线程历史。阶段 2 的 `Delta` 更新同一条助手消息；每个完成片段的引用按正文位置附加。
-- ChatGPT 等待模型时显示「正在进行思考...」，连接故障重试时显示「正在尝试重新连接...」和次数。两种状态独立于取材和正文，用户可以通过「终止回复」停止连接尝试和等待。
-- Agent 清理 Activity 后可以进入正式输出，也可以在下一片段取材时再次显示 Activity。取消或错误会清理临时内容，并保留已经输出的正式文字与完成引用。
-- PDF EntitySource 引用点击后交给 Reader 激活对应 Source 并跳转页码。
-- Reader 为每个 Explanation thread 保留独立 ChatKit 会话。切换到其他标签只隐藏当前会话，不卸载它，因此后台回复继续流入原会话。
-- 已有 thread 的后续消息可能在概览后触发“新开对话”确认。确认后当前 loop 结束，Reader 新增一个 ChatKit 会话并把同一条用户问题和原模型自动发送到新 thread，不复制历史；自动交接失败时保留原问题并提供重试。
-- `initialDraft` 可在 ChatKit ready 后预填输入框，不会自动发送；`autoSend` 用于明确的跨 thread 交接。
-- Annotation 浮窗复用同一个 `ChatKitChat` 进行聊天和引用呈现。当前它临时调用 Explanation 后端；选区上下文由 Annotation 浮窗放进初始草稿。ChatKit iframe 没有公开消息文字选区回调，因此不能从 Explanation 或聊天回复中直接发起精确文本批注。
-- thread 只保存在运行期内存，附件和 Annotation Agent 尚未接入。
-
-## ChatKit 部署
-
-Windows 正式包需设置获发的 `VITE_CHATKIT_DOMAIN_KEY`，并在 ChatKit 登记实际打包应用的 Tauri origin。开发环境的 `local-dev` key 只用于本机开发，不证明打包环境已验证。
+后端共用显示事件见 [Agent README](../../../backend/agent/README.md)，本机传输和凭据边界见后端 `agent/chatkit.rs`。

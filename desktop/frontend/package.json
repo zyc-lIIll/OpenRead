@@ -11,7 +11,6 @@
     "tauri": "cd ../backend && tauri"
   },
   "dependencies": {
-    "@openai/chatkit-react": "^1.6.1",
     "@tauri-apps/api": "^2.0.0",
     "katex": "^0.16.47",
     "pdfjs-dist": "6.5.438",
