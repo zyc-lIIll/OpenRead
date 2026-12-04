@@ -1,0 +1,140 @@
+name: Windows release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/frontend/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check release tag and notes
+        id: metadata
+        shell: pwsh
+        run: |
+          $tauri = Get-Content desktop/backend/tauri.conf.json -Raw | ConvertFrom-Json
+          $cargoVersion = (Select-String desktop/backend/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $package = Get-Content desktop/frontend/package.json -Raw | ConvertFrom-Json
+          $version = $tauri.version
+          if ($version -ne $cargoVersion -or $version -ne $package.version -or $env:GITHUB_REF_NAME -ne "v$version") {
+            throw 'Git tag and application versions must match.'
+          }
+          $pattern = "(?ms)^## \[$([regex]::Escape($version))\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
+          $changelog = Get-Content CHANGELOG.md -Raw
+          $noteMatch = [regex]::Match($changelog, $pattern)
+          if (-not $noteMatch.Success -or [string]::IsNullOrWhiteSpace($noteMatch.Groups[1].Value)) {
+            throw "CHANGELOG.md has no notes for $version."
+          }
+          $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          [IO.File]::WriteAllText($notes, $noteMatch.Groups[1].Value.Trim(), [Text.UTF8Encoding]::new($false))
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "notes=$notes" >> $env:GITHUB_OUTPUT
+
+      - name: Install frontend dependencies
+        run: npm ci --no-audit --no-fund
+        working-directory: desktop/frontend
+
+      - name: Run Rust tests
+        shell: pwsh
+        working-directory: desktop/backend
+        run: |
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'openread-target'
+          cargo test --locked
+
+      - name: Build Windows installer
+        shell: pwsh
+        working-directory: desktop/frontend
+        run: |
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'openread-target'
+          npm run tauri -- build
+
+      - name: Prepare installer and checksum
+        id: assets
+        shell: pwsh
+        run: |
+          $version = '${{ steps.metadata.outputs.version }}'
+          $target = Join-Path $env:RUNNER_TEMP 'openread-target\release\bundle\nsis'
+          $installer = Get-ChildItem $target -Filter "OpenRead_${version}_x64-setup.exe" | Select-Object -First 1
+          if (-not $installer) { throw 'NSIS installer was not produced.' }
+          $asset = Join-Path $env:RUNNER_TEMP "OpenRead-v${version}-x64-setup.exe"
+          Copy-Item -LiteralPath $installer.FullName -Destination $asset
+          $checksum = "$asset.sha256"
+          $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath $checksum -Value "$hash  $(Split-Path -Leaf $asset)" -Encoding ascii
+          "installer=$asset" >> $env:GITHUB_OUTPUT
+          "checksum=$checksum" >> $env:GITHUB_OUTPUT
+
+      - name: Create GitHub release and upload assets
+        uses: actions/github-script@v9.0.0
+        env:
+          RELEASE_VERSION: ${{ steps.metadata.outputs.version }}
+          RELEASE_NOTES: ${{ steps.metadata.outputs.notes }}
+          INSTALLER: ${{ steps.assets.outputs.installer }}
+          CHECKSUM: ${{ steps.assets.outputs.checksum }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require("fs");
+            const path = require("path");
+            const { owner, repo } = context.repo;
+            const tag = context.ref.replace("refs/tags/", "");
+            const body = fs.readFileSync(process.env.RELEASE_NOTES, "utf8");
+            const releases = await github.paginate(github.rest.repos.listReleases, { owner, repo, per_page: 100 });
+            let release = releases.find((item) => item.tag_name === tag);
+            if (release && !release.draft) {
+              const assets = (await github.rest.repos.listReleaseAssets({ owner, repo, release_id: release.id })).data;
+              const expected = [process.env.INSTALLER, process.env.CHECKSUM].map((asset) => path.basename(asset));
+              if (expected.every((name) => assets.some((asset) => asset.name === name && asset.state === "uploaded" && asset.size > 0))) {
+                core.notice(`OpenRead ${tag} is already published with both assets.`);
+                return;
+              }
+              throw new Error(`OpenRead ${tag} is already public but is missing a complete asset; refusing to publish a partial release.`);
+            }
+            if (!release) {
+              release = (await github.rest.repos.createRelease({
+                owner,
+                repo,
+                tag_name: tag,
+                name: `OpenRead v${process.env.RELEASE_VERSION}`,
+                body,
+                draft: true,
+                prerelease: false,
+              })).data;
+            }
+            await github.rest.repos.updateRelease({ owner, repo, release_id: release.id, body, draft: true });
+            const assets = (await github.rest.repos.listReleaseAssets({ owner, repo, release_id: release.id })).data;
+            for (const asset of [process.env.INSTALLER, process.env.CHECKSUM]) {
+              const name = path.basename(asset);
+              for (const existing of assets.filter((item) => item.name === name)) {
+                await github.rest.repos.deleteReleaseAsset({ owner, repo, asset_id: existing.id });
+              }
+              const stats = fs.statSync(asset);
+              await github.rest.repos.uploadReleaseAsset({
+                owner,
+                repo,
+                release_id: release.id,
+                name,
+                data: fs.readFileSync(asset),
+                headers: {
+                  "content-type": "application/octet-stream",
+                  "content-length": stats.size,
+                },
+              });
+            }
+            await github.rest.repos.updateRelease({ owner, repo, release_id: release.id, draft: false });
