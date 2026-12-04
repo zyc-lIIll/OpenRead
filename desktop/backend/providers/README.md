@@ -6,6 +6,8 @@
 
 配置存放在用户应用数据目录的 `providers.json`。每个服务商有稳定 ID、可编辑名称、Base URL、API Key 和模型列表。设置调用 `list_providers`、`save_provider`、`delete_provider`。前端只收到 `id`、`name`、`baseUrl`、`models` 和 `hasKey`。编辑时留空 Key 保留已有值，Key 本身不会返回前端。
 
+ACR 会在独立进程打开。多个进程保存或删除服务商时共用旁边的文件锁，并在锁内重新读取最新配置，避免并发更新互相覆盖。读取仍通过原子替换的 JSON 文件取得完整旧版或新版配置。
+
 ```json
 {
   "version": 1,

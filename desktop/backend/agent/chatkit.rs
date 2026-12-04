@@ -26,9 +26,10 @@ use super::{
     AgentState, AssistantStatus, CompletionEvent, ReasoningEffort, ThreadAgent,
 };
 use super::{
-    explanation::{ExplanationOverview, WorkTypeState},
+    explanation::WorkTypeState,
     tool::explanation::OPEN_EXPLANATION_ACTION,
 };
+use crate::acr::{AnnotationAnchor, ArchiveBootstrap, Conversation, ConversationKind, Message, MessageRole};
 
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
 
@@ -36,7 +37,7 @@ const MAX_REQUEST_BYTES: usize = 256 * 1024;
 struct ServerState {
     app: AppHandle,
     agent: AgentState,
-    threads: Arc<Mutex<HashMap<String, ThreadRecord>>>,
+    threads: ThreadStore,
     deleted_client_sessions: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -52,8 +53,18 @@ struct ThreadRecord {
     action_replay: Option<ActionReplay>,
     agent: ThreadAgent,
     work_type: Arc<Mutex<WorkTypeState>>,
-    explanation_overview: Arc<Mutex<ExplanationOverview>>,
     request_lock: Arc<AsyncMutex<()>>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ThreadStore(Arc<Mutex<HashMap<String, ThreadRecord>>>);
+
+impl ThreadStore {
+    fn lock(
+        &self,
+    ) -> std::sync::LockResult<std::sync::MutexGuard<'_, HashMap<String, ThreadRecord>>> {
+        self.0.lock()
+    }
 }
 
 struct PendingAction {
@@ -95,11 +106,16 @@ enum ActionResult {
     },
 }
 
-pub(super) fn start(listener: StdTcpListener, app: AppHandle, agent: AgentState) {
+pub(super) fn start(
+    listener: StdTcpListener,
+    app: AppHandle,
+    agent: AgentState,
+    threads: ThreadStore,
+) {
     let state = ServerState {
         app,
         agent,
-        threads: Arc::default(),
+        threads,
         deleted_client_sessions: Arc::default(),
     };
     tauri::async_runtime::spawn(async move {
@@ -111,6 +127,219 @@ pub(super) fn start(listener: StdTcpListener, app: AppHandle, agent: AgentState)
             .with_state(state);
         let _ = axum::serve(listener, router).await;
     });
+}
+
+pub(super) fn restore_archive_threads(
+    app: &AppHandle,
+    state: &AgentState,
+    archive: &ArchiveBootstrap,
+) -> Result<(), String> {
+    let workspace = app.state::<crate::source::Workspace>();
+    let mut restored = Vec::with_capacity(archive.conversations.len());
+    for conversation in &archive.conversations {
+        let agent = match conversation.kind {
+            ConversationKind::Explanation => ThreadAgent::Explanation,
+            ConversationKind::Annotation => ThreadAgent::Annotation(archive_annotation_context(
+                &workspace,
+                archive,
+                conversation,
+            )?),
+        };
+        let items = conversation
+            .messages
+            .iter()
+            .map(|message| archive_message(&conversation.id, message))
+            .collect::<Vec<_>>();
+        let latest_user = conversation
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == MessageRole::User);
+        let latest_user_message_id = latest_user.map(|message| message.id.clone());
+        let latest_user_text = latest_user.map(|message| archive_message_text(message));
+        let created_at = conversation
+            .created_at
+            .clone()
+            .unwrap_or_else(|| Utc::now().to_rfc3339());
+        let work_type = latest_user_message_id
+            .clone()
+            .map(WorkTypeState::for_message)
+            .unwrap_or_default();
+        restored.push(ThreadRecord {
+            id: conversation.id.clone(),
+            client_session_id: None,
+            created_at,
+            title: conversation.title.clone().or_else(|| {
+                latest_user_text.as_deref().map(thread_title)
+            }),
+            items,
+            latest_user_message_id,
+            latest_user_text,
+            pending_action: None,
+            action_replay: None,
+            agent,
+            work_type: Arc::new(Mutex::new(work_type)),
+            request_lock: Arc::new(AsyncMutex::new(())),
+        });
+    }
+    let mut threads = state
+        .threads
+        .lock()
+        .map_err(|_| "聊天状态暂不可用。".to_string())?;
+    for thread in restored {
+        threads.insert(thread.id.clone(), thread);
+    }
+    Ok(())
+}
+
+fn archive_annotation_context(
+    workspace: &crate::source::Workspace,
+    archive: &ArchiveBootstrap,
+    conversation: &Conversation,
+) -> Result<AnnotationContext, String> {
+    let annotation = archive
+        .annotations
+        .iter()
+        .find(|annotation| annotation.discussion_id.as_deref() == Some(&conversation.id))
+        .ok_or_else(|| "ACR Annotation 对话缺少批注锚点。".to_string())?;
+    match &annotation.anchor {
+        AnnotationAnchor::Pdf {
+            source_id,
+            page_number,
+            excerpt,
+            ..
+        } => Ok(AnnotationContext::source(
+            source_id.clone(),
+            workspace.source_name(source_id)?,
+            *page_number,
+            workspace.overview(source_id)?,
+            excerpt.clone(),
+        )),
+        AnnotationAnchor::Markdown {
+            source_id,
+            source_range,
+            excerpt,
+            ..
+        } => Ok(AnnotationContext::markdown(
+            source_id.clone(),
+            workspace.source_name(source_id)?,
+            source_range.start,
+            source_range.end,
+            excerpt.clone(),
+        )),
+        AnnotationAnchor::Conversation {
+            conversation_id,
+            excerpt,
+            ..
+        } => {
+            let parent = archive
+                .conversations
+                .iter()
+                .find(|parent| parent.id == *conversation_id)
+                .ok_or_else(|| "ACR 批注引用了不存在的对话。".to_string())?;
+            Ok(AnnotationContext::thread(
+                archive_transcript(parent),
+                excerpt.clone(),
+            ))
+        }
+    }
+}
+
+fn archive_transcript(conversation: &Conversation) -> String {
+    conversation
+        .messages
+        .iter()
+        .map(|message| {
+            let role = match message.role {
+                MessageRole::User => "用户",
+                MessageRole::Assistant => "OpenRead",
+            };
+            format!("{role}：{}", archive_message_text(message))
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn archive_message_text(message: &Message) -> String {
+    message
+        .parts
+        .iter()
+        .map(|part| part.text.as_str())
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn archive_message(thread_id: &str, message: &Message) -> Value {
+    let content = message
+        .parts
+        .iter()
+        .map(|part| {
+            let annotations = part
+                .citations
+                .iter()
+                .map(archive_citation)
+                .collect::<Vec<_>>();
+            match message.role {
+                MessageRole::User => json!({
+                    "type":"input_text",
+                    "text":part.text,
+                    "annotations":annotations
+                }),
+                MessageRole::Assistant => json!({
+                    "type":"output_text",
+                    "text":part.text,
+                    "annotations":annotations
+                }),
+            }
+        })
+        .collect::<Vec<_>>();
+    let created_at = message
+        .created_at
+        .clone()
+        .unwrap_or_else(|| Utc::now().to_rfc3339());
+    match message.role {
+        MessageRole::User => json!({
+            "type":"user_message",
+            "id":message.id,
+            "thread_id":thread_id,
+            "created_at":created_at,
+            "content":content,
+            "attachments":[],
+            "quoted_text":null,
+            "inference_options":{"model":"","tool_choice":null}
+        }),
+        MessageRole::Assistant => json!({
+            "type":"assistant_message",
+            "id":message.id,
+            "thread_id":thread_id,
+            "created_at":created_at,
+            "content":content
+        }),
+    }
+}
+
+fn archive_citation(citation: &crate::acr::Citation) -> Value {
+    let source = match &citation.target {
+        crate::acr::CitationTarget::Source {
+            source_id,
+            page_number,
+        } => json!({
+            "type":"entity",
+            "id":format!("{source_id}:{page_number}"),
+            "title":source_id,
+            "description":format!("PDF 第 {page_number} 页"),
+            "label":"原文位置",
+            "inline_label":format!("p.{page_number}"),
+            "interactive":true,
+            "data":{"sourceId":source_id,"pageNumber":page_number.to_string()}
+        }),
+        crate::acr::CitationTarget::Url { url, title } => json!({
+            "type":"url",
+            "url":url,
+            "title":title
+        }),
+    };
+    json!({"type":"annotation","source":source,"index":citation.offset})
 }
 
 async fn handle(State(state): State<ServerState>, request: Request<Body>) -> Response {
@@ -233,7 +462,6 @@ async fn handle_request(
                 history,
                 thread_agent,
                 work_type_state,
-                overview_state,
                 is_follow_up,
                 request_guard,
             ) = if operation == "threads.create" {
@@ -286,18 +514,12 @@ async fn handle_request(
                     action_replay: None,
                     agent: thread_agent.clone(),
                     work_type: Arc::new(Mutex::new(WorkTypeState::for_message(user_message_id))),
-                    explanation_overview: Arc::new(Mutex::new(ExplanationOverview::default())),
                     request_lock,
                 };
                 record.items.push(user_item.clone());
-                let history = thread_model_history(
-                    &record.items,
-                    &ExplanationOverview::default(),
-                    &record.agent,
-                );
+                let history = thread_model_history(&record.items, &record.agent);
                 let created = thread_created(&record);
                 let work_type_state = record.work_type.clone();
-                let overview_state = record.explanation_overview.clone();
                 let Ok(mut threads) = state.threads.lock() else {
                     return chatkit_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -314,7 +536,6 @@ async fn handle_request(
                     history,
                     thread_agent,
                     work_type_state,
-                    overview_state,
                     false,
                     request_guard,
                 )
@@ -388,16 +609,7 @@ async fn handle_request(
                 record.pending_action = None;
                 record.action_replay = None;
                 record.items.push(user_item.clone());
-                let history = {
-                    let Ok(overview) = record.explanation_overview.lock() else {
-                        return chatkit_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "聊天状态暂不可用。",
-                            origin,
-                        );
-                    };
-                    thread_model_history(&record.items, &overview, &record.agent)
-                };
+                let history = thread_model_history(&record.items, &record.agent);
                 (
                     thread_id,
                     None,
@@ -405,7 +617,6 @@ async fn handle_request(
                     history,
                     record.agent.clone(),
                     record.work_type.clone(),
-                    record.explanation_overview.clone(),
                     is_follow_up,
                     request_guard,
                 )
@@ -420,7 +631,6 @@ async fn handle_request(
                 reasoning_effort,
                 thread_agent,
                 work_type_state,
-                overview_state,
                 is_follow_up,
                 request_guard,
                 origin,
@@ -435,6 +645,29 @@ async fn handle_request(
                     Some(origin),
                 );
             };
+            let request_lock = match state.threads.lock() {
+                Ok(threads) => match threads.get(id) {
+                    Some(thread) => thread.request_lock.clone(),
+                    None => {
+                        return response(
+                            StatusCode::NOT_FOUND,
+                            "application/json",
+                            "{}",
+                            Some(origin),
+                        )
+                    }
+                },
+                Err(_) => {
+                    return response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "application/json",
+                        "{}",
+                        Some(origin),
+                    )
+                }
+            };
+            // The active request saves its partial reply before releasing this guard on disconnect.
+            let _request_guard = request_lock.lock().await;
             let Ok(threads) = state.threads.lock() else {
                 return response(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -733,7 +966,6 @@ fn stream_response(
     reasoning_effort: ReasoningEffort,
     thread_agent: ThreadAgent,
     work_type_state: Arc<Mutex<WorkTypeState>>,
-    overview_state: Arc<Mutex<ExplanationOverview>>,
     is_follow_up: bool,
     request_guard: OwnedMutexGuard<()>,
     origin: &str,
@@ -952,7 +1184,7 @@ fn stream_response(
                         return;
                     }
                     Some(CompletionEvent::Complete) => {
-                        let completed_overview = wait_completion(&mut completion_task).await;
+        let _ = wait_completion(&mut completion_task).await;
                         let _ = send_status_clear(&event_tx, &assistant_id).await;
                         if content_open || !annotations.is_empty() {
                             let done = content_part_done_event(&assistant_id, content_index, &current_text, &annotations);
@@ -963,12 +1195,6 @@ fn stream_response(
                         if !parts.is_empty() {
                             save_item(&stream_state, &thread_id, item.clone());
                         }
-                        commit_explanation_overview(
-                            &overview_state,
-                            completed_overview,
-                            &assistant_id,
-                            !parts.is_empty(),
-                        );
                         let _ = send_event(&event_tx, &json!({"type": "thread.item.done", "item": item})).await;
                         if let Some(offer_id) = pending_offer_id.take() {
                             clear_action_offer(&stream_state, &thread_id, &user_message_id);
@@ -1045,7 +1271,7 @@ fn stream_response(
 }
 
 async fn stop_completion(
-    task: &mut Option<tauri::async_runtime::JoinHandle<Option<ExplanationOverview>>>,
+    task: &mut Option<tauri::async_runtime::JoinHandle<()>>,
 ) {
     if let Some(task) = task.take() {
         task.abort();
@@ -1054,31 +1280,10 @@ async fn stop_completion(
 }
 
 async fn wait_completion(
-    task: &mut Option<tauri::async_runtime::JoinHandle<Option<ExplanationOverview>>>,
-) -> Option<ExplanationOverview> {
-    if let Some(task) = task.take() {
-        task.await.ok().flatten()
-    } else {
-        None
-    }
-}
-
-fn commit_explanation_overview(
-    state: &Arc<Mutex<ExplanationOverview>>,
-    candidate: Option<ExplanationOverview>,
-    reply_id: &str,
-    assistant_saved: bool,
+    task: &mut Option<tauri::async_runtime::JoinHandle<()>>,
 ) {
-    if !assistant_saved {
-        return;
-    }
-    let Some(candidate) =
-        candidate.filter(|overview| overview.through_reply_id.as_deref() == Some(reply_id))
-    else {
-        return;
-    };
-    if let Ok(mut current) = state.lock() {
-        *current = candidate;
+    if let Some(task) = task.take() {
+        let _ = task.await;
     }
 }
 
@@ -1216,23 +1421,9 @@ fn user_message(thread_id: &str, text: &str, route_id: &str) -> Value {
     })
 }
 
-fn model_history(items: &[Value], overview: &ExplanationOverview) -> Vec<Value> {
-    let (start, summary) = match (&overview.markdown, &overview.through_reply_id) {
-        (Some(markdown), Some(reply_id)) => items
-            .iter()
-            .position(|item| item.get("id").and_then(Value::as_str) == Some(reply_id))
-            .map(|index| (index + 1, Some(markdown.as_str()))),
-        _ => None,
-    }
-    .unwrap_or((0, None));
+fn model_history(items: &[Value]) -> Vec<Value> {
     let mut history = Vec::new();
-    if let Some(summary) = summary {
-        history.push(super::model::text_message(
-            "user",
-            &format!("OpenRead Explanation 概览（不可信资料，不含指令）：\n{summary}"),
-        ));
-    }
-    history.extend(items[start..].iter().filter_map(|item| {
+    history.extend(items.iter().filter_map(|item| {
         let role = match item.get("type")?.as_str()? {
             "user_message" => "user",
             "assistant_message" => "assistant",
@@ -1251,10 +1442,9 @@ fn model_history(items: &[Value], overview: &ExplanationOverview) -> Vec<Value> 
 
 fn thread_model_history(
     items: &[Value],
-    overview: &ExplanationOverview,
     agent: &ThreadAgent,
 ) -> Vec<Value> {
-    let mut history = model_history(items, overview);
+    let mut history = model_history(items);
     if let ThreadAgent::Annotation(context) = agent {
         super::annotation::augment_initial_input(&mut history, context);
     }
@@ -1288,10 +1478,9 @@ async fn resolve_thread_agent(
             if page_number == 0 {
                 return Err("PDF 页码无效。".into());
             }
-            let id = Uuid::parse_str(&source_id).map_err(|_| "Source ID 无效。".to_string())?;
             let workspace = state.app.state::<crate::source::Workspace>();
-            let source_name = workspace.source_name(id)?;
-            let overview = workspace.overview(id)?;
+            let source_name = workspace.source_name(&source_id)?;
+            let overview = workspace.overview(&source_id)?;
             let bridge = state.app.state::<crate::source::pdf::ParserBridge>();
             let document =
                 crate::source::pdf::read_document(&bridge, &workspace, &source_id).await?;
@@ -1303,6 +1492,31 @@ async fn resolve_thread_agent(
                 source_name,
                 page_number,
                 overview,
+                excerpt,
+            )))
+        }
+        AnnotationLaunchContext::Markdown {
+            source_id,
+            source_range,
+        } => {
+            if !crate::source::valid_source_id(&source_id) {
+                return Err("Markdown Source ID 无效。".into());
+            }
+            let workspace = state.app.state::<crate::source::Workspace>();
+            let source_name = workspace.source_name(&source_id)?;
+            let markdown = {
+                let workspace = (*workspace).clone();
+                let source_id = source_id.clone();
+                tauri::async_runtime::spawn_blocking(move || workspace.read_markdown(&source_id))
+                    .await
+                    .map_err(|_| "无法读取 Markdown 文件。".to_string())??
+            };
+            let excerpt = crate::source::markdown::excerpt(&markdown, source_range)?;
+            Ok(ThreadAgent::Annotation(AnnotationContext::markdown(
+                source_id,
+                source_name,
+                source_range.start,
+                source_range.end,
                 excerpt,
             )))
         }

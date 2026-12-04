@@ -146,6 +146,7 @@ p + p { margin-top: 7px; }
 
 .reader { display: grid; width: 100%; height: 100vh; height: 100dvh; min-height: 440px; grid-template-rows: 44px minmax(0, 1fr); background: var(--window); }
 .topbar { z-index: 4; display: flex; align-items: center; gap: 12px; padding: 0 9px; border-bottom: 1px solid var(--line); background: var(--surface); }
+.acr-export-status { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .reader-brand { display: inline-flex; height: 40px; align-items: center; gap: 3px; padding: 2px 8px; border: 0; background: transparent; }
 .reader-brand:hover:not(:disabled) { background: var(--selected); }
 .reader-brand-mark { position: relative; display: block; width: 36px; height: 32px; }
@@ -202,6 +203,9 @@ button.annotation-marker:hover:not(:disabled) { background: var(--accent); }
 .annotation-cleanup-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 10px 0; padding: 7px 9px; color: var(--error); border: 1px solid var(--line); border-radius: 7px; font-size: 11px; }
 .annotation-cleanup-notice button { flex: 0 0 auto; padding: 3px 7px; }
 .pdf-viewer-shell { display: flex; min-height: 0; flex: 1; }
+.markdown-source-scroll { display: flex; min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; background: var(--field); }
+.markdown-source-content { width: min(100%, 980px); min-height: 100%; flex: 0 0 auto; margin: 0 auto; overflow: visible; background: var(--surface); }
+.markdown-source-loading, .markdown-source-error { margin: auto; padding: 20px; }
 .source-name { margin: auto; padding: 20px; overflow-wrap: anywhere; text-align: center; }
 .selection-action { position: absolute; z-index: 18; display: flex; align-items: center; gap: 6px; padding: 6px 10px; color: #fff; border: 1px solid #125bda; border-radius: 7px; background: #1769f6; box-shadow: 0 3px 14px #0003; font-size: 12px; white-space: nowrap; }
 .selection-action:hover:not(:disabled) { color: #1769f6; border-color: #1769f6; background: var(--surface); }

@@ -30,22 +30,21 @@ flowchart TD
     K -->|finish_explanation| L{是否有计划}
     L -->|是| M[update_plan required，最多 3 次核对]
     M -->|继续| G
-    M -->|结束| N[overview_explanation required，隐藏更新线程摘要]
-    L -->|否| N
-    N --> O[回复完成，保留可见历史并压缩后续模型上下文]
+    M -->|结束| O[回复完成]
+    L -->|否| O
 ```
 
-新线程首次消息使用三个隔离的 required 轮次；已有 thread 的后续消息会在 `get_overview` 后插入 required 新建建议轮次。用户拒绝后调用 `select_work_type`；用户接受则结束当前 loop，并把相同问题和模型自动发送到新 thread。普通阶段一请求使用 auto，且不再开放 `select_work_type`。所选类型仍保存在 ChatKit thread；source 讲解和复盘在普通取材前增加计划创建轮。阶段一仅文本输出时下一轮只允许 `organize_output`。阶段二正文完成后，由独立 required 控制轮选择继续或结束；source 讲解和复盘先核对计划，结束后以隐藏工具更新线程概览。
+新线程首次消息使用三个隔离的 required 轮次；已有 thread 的后续消息会在 `get_overview` 后插入 required 新建建议轮次。用户拒绝后调用 `select_work_type`；用户接受则结束当前 loop，并把相同问题和模型自动发送到新 thread。普通阶段一请求使用 auto，且不再开放 `select_work_type`。所选类型保存在 ChatKit thread；source 讲解和复盘在普通取材前增加计划创建轮。阶段一仅文本输出时下一轮只允许 `organize_output`。阶段二正文完成后，由独立 required 控制轮选择继续或结束；source 讲解和复盘先核对计划，完成后直接结束回复。
 
 ## 文件职责
 
 | 文件或目录 | 职责 |
 | --- | --- |
 | `mod.rs` | 解析并固定路由；拼接 `system.md`、`skill_prompt.md` 和按 thread 状态选择的长 prompt；注册工具、启动循环并发送结束事件 |
-| `agent_loop.rs` | Explanation 启动轮次、工具白名单、阶段控制、计划状态、隐藏摘要、截断续写、引用和片段边界 |
+| `agent_loop.rs` | Explanation 启动轮次、工具白名单、阶段控制、计划状态、截断续写、引用和片段边界 |
 | `system.md` | 对话角色、安全边界、Source 使用、引用和回答要求 |
 | `skill_prompt.md`、`select_work_type_prompt.md` | 开放 skill 使用规则；尚未选 work_type 时的低成本选择提示 |
-| `tool/explanation/` | work_type、新建建议、阶段控制、计划和概览 schema；handler 返回 thread 状态更新 |
+| `tool/explanation/` | work_type、新建建议、阶段控制和计划 schema；handler 返回 thread 状态更新 |
 | `tool/markdown.rs` | 只按编译期白名单读取内置 Markdown 指引，不接受任意路径 |
 | `skill/explanation/` | 五类 Explanation work_type 的长 Markdown 指引 |
 | `skill/` | 多 Agent 共用的开放 skill；由 `get_skill_menu` / `get_skill` 按需加入 input |
@@ -54,7 +53,7 @@ flowchart TD
 
 ## Work Type 与 Skill
 
-`select_work_type` 在新 thread 的第 3 个模型轮次选择或确认 work_type；已有 thread 的消息在新建建议轮结束后调用它（通常是第 4 轮）。它支持 Source 讲解、知识问题、伴读讨论、复盘或其他。选择保存在当前 ChatKit thread 内；不同 thread 的类型互不影响。work_type 与线程概览都只保存在进程内，应用退出后清除。
+`select_work_type` 在新 thread 的第 3 个模型轮次选择或确认 work_type；已有 thread 的消息在新建建议轮结束后调用它（通常是第 4 轮）。它支持 Source 讲解、知识问题、伴读讨论、复盘或其他。选择保存在当前 ChatKit thread 内；不同 thread 的类型互不影响。work_type 只保存在进程内，应用退出后清除。
 
 基础 instructions 固定包含 `system.md`、`skill_prompt.md`、工具可用性规则和 `select_work_type_prompt.md`；已选择时还拼入对应的 `skill/explanation/*.md`。work_type 选择后重建条件 prompt，不累加旧类型内容。阶段一或阶段二的固定提示按当前模型请求阶段附加。
 
@@ -64,20 +63,20 @@ flowchart TD
 
 | 部分 | Explanation 内容 |
 | --- | --- |
-| `tools` | required 启动、计划、阶段控制和摘要轮仅开放目标工具；普通阶段一/二分别开放自己的工具集并使用 auto。dispatch 使用同轮白名单。 |
-| `instructions` | `system.md` + `skill_prompt.md` + 工具规则 + work_type 选择提示与当前 skill + 当前阶段提示；计划创建/核对和隐藏摘要轮另附各自短提示。 |
-| `input` | 新消息开始时使用线程摘要及其后的未概括历史；前三个启动轮各自追加对应工具提示。后续 thread 的新建建议被拒绝后，work_type 轮不再追加该提示。临时启动提示不写入持久 input，Responses 续传仍按持久消息边界插入原始输出。loop 再按序追加用户/助手文本、工具调用和结果、计划表及网页来源目录。 |
+| `tools` | required 启动、计划和阶段控制轮仅开放目标工具；普通阶段一/二分别开放自己的工具集并使用 auto。dispatch 使用同轮白名单。 |
+| `instructions` | `system.md` + `skill_prompt.md` + 工具规则 + work_type 选择提示与当前 skill + 当前阶段提示；计划创建和核对轮另附各自短提示。 |
+| `input` | 每次新消息都从 ChatKit 完整可见历史构造；前三个启动轮各自追加对应工具提示。后续 thread 的新建建议被拒绝后，work_type 轮不再追加该提示。临时启动提示不写入持久 input，Responses 续传仍按持久消息边界插入原始输出。loop 再按序追加用户/助手文本、工具调用和结果、计划表及网页来源目录。 |
 | `Context` | 模型层的不透明协议续传数据，和上述三部分分开传递，不序列化进 messages。 |
 
 ## 阶段行为与验证
 
 - **阶段 1 · 取材**：新线程首次消息依次只开放 required `list_sources`、`get_overview`（`source_ids` 数组）和 `select_work_type`。已有线程后续消息在前两轮后只开放 required `should_create_new_explanation`；false 时再只开放 required `select_work_type`，true 时显示新建确认并暂停 loop。接受后新线程自动发送原问题和原模型，拒绝后继续当前 thread。未初始化 Source 不会列出，也不能通过 `get_overview` 或 `read_source` 读取。后续普通阶段一轮开放 Source、skill、`organize_output` 和统一的 `web_search`，使用 auto。若只返回文本，下一轮仅开放 required `organize_output`。source 讲解和复盘在选择 work_type 后额外 required 调用 `organize_plan`。
 - **计划核对**：计划存于当前用户消息的 loop 本地状态，按阶段一/二循环记录目标；进入阶段一时作为一次消息加入 `input`。阶段二结束选择后，source 讲解和复盘以唯一的 required `update_plan` 轮更新进度。完成状态与继续/结束选择不一致时最多调用三次；仍冲突则采用最初选择。
-- **阶段 2 · 正式输出**：普通输出轮开放 `get_skill_menu` 和 `get_skill`，使用 auto，正文通过 `Delta` 写入同一条助手消息。正文完成后进入仅开放 `continue_collection` 和 `finish_explanation` 的 required 控制轮。继续会结束当前片段并回阶段一；结束会触发隐藏摘要更新。`continue_output` 已移除。
-- **隐藏摘要、截断与结束**：最终接受结束选择后 required 调用 `overview_explanation`，替换当前 ChatKit thread 唯一的 Markdown 概览，不发送正文或 Activity。后续模型输入用概览替代其覆盖的旧消息，ChatKit 仍保留完整可见记录。服务商输出上限截断会在当前阶段自动续写，最多连续 8 次；单次回复最多 64 次模型请求、64 次工具调用。
-- **失败与取消**：只在收到完整且有效的函数调用后应用控制。取消或错误清理临时播报并保留已完成正文与引用。工具参数、工具结果和模型层不透明 `Context` 不进入 UI。
+- **阶段 2 · 正式输出**：普通输出轮开放 `get_skill_menu` 和 `get_skill`，使用 auto，正文通过 `Delta` 写入同一条助手消息。正文完成后进入仅开放 `continue_collection` 和 `finish_explanation` 的 required 控制轮。继续会结束当前片段并回阶段一；结束时若有计划则先核对计划，随后直接完成回复。`continue_output` 已移除。
+- **截断与结束**：服务商输出上限截断会在当前阶段自动续写，最多连续 8 次；单次回复最多 64 次模型请求和 64 次工具调用。结束后保留完整 ChatKit 可见历史；后续模型请求继续使用该历史，不另发隐藏总结轮。
+- **失败与取消**：只在收到完整且有效的函数调用后应用控制。取消或错误清理临时播报并保留已完成正文与引用。若 Compose 已流出正文后响应中断，会结束并保存已生成片段，并提示内容已保留。已有正式片段后，阶段决策失败或结束讲解时的计划更新失败会保留回答并正常结束，不把内部控制请求错误显示成回答失败。继续取材所需的后续请求失败仍会显示错误。工具参数、工具结果和模型层不透明 `Context` 不进入 UI。
 
-一次用户消息的 loop 中跨阶段保留完整 `input` 和模型返回的 opaque Context，以 `KeepAll` 使用当前消息历史。线程概览只替代已覆盖的较早 ChatKit 消息；概览生成失败或回复未完整保存时保留旧概览和未概括消息，避免丢失上下文。
+一次用户消息的 loop 中跨阶段保留完整 `input` 和模型返回的 opaque Context，以 `KeepAll` 使用当前消息历史。每条新消息从 ChatKit 已保存的完整可见历史开始，回复完成后不做摘要替换。
 
 ## Source 工具与引用
 
@@ -91,4 +90,4 @@ flowchart TD
 
 ## 当前限制
 
-当前只对 PDF 提供原文工具和页码引用。ChatGPT 路由可提供内建搜索，通用 API 路由明确没有搜索实现。线程、消息和运行期引用只保存在当前进程；跨会话持久化、讲解文档版本和 ACR 读写尚未实现。Annotation 使用独立 Agent，详见 [Annotation README](../annotation/README.md)。
+当前只对 PDF 提供原文工具和页码引用。ChatGPT 路由可提供内建搜索，通用 API 路由明确没有搜索实现。线程、消息和运行期引用只保存在当前进程；跨运行期持久化和讲解文档版本尚未实现。受支持子集的 ACR v1 导入会在新进程中恢复对话，当前运行期公开对话可通过阅读台导出为 ACR。Annotation 使用独立 Agent，详见 [Annotation README](../annotation/README.md)。

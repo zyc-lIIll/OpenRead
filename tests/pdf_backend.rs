@@ -13,26 +13,25 @@ fn imported_workspace() -> (tempfile::TempDir, Workspace, String) {
 #[test]
 fn reads_bounded_ranges_only_for_imported_ids() {
     let (_dir, workspace, source_id) = imported_workspace();
-    let id = Uuid::parse_str(&source_id).unwrap();
-    assert_eq!(workspace.file_size(id).unwrap(), 21);
-    assert_eq!(workspace.read_range(id, 5, 6).unwrap(), b"1.7 sa");
-    assert!(workspace.read_range(id, 0, 0).is_err());
-    assert!(workspace.read_range(id, 0, 1024 * 1024 + 1).is_err());
-    assert!(workspace.read_range(id, 19, 3).is_err());
-    assert!(workspace.read_range(Uuid::new_v4(), 0, 1).is_err());
-    assert!(workspace.read_range(id, u64::MAX, 1).is_err());
+    assert_eq!(workspace.file_size(&source_id).unwrap(), 21);
+    assert_eq!(workspace.read_range(&source_id, 5, 6).unwrap(), b"1.7 sa");
+    assert!(workspace.read_range(&source_id, 0, 0).is_err());
+    assert!(workspace.read_range(&source_id, 0, 1024 * 1024 + 1).is_err());
+    assert!(workspace.read_range(&source_id, 19, 3).is_err());
+    assert!(workspace.read_range("unknown", 0, 1).is_err());
+    assert!(workspace.read_range(&source_id, u64::MAX, 1).is_err());
 }
 
 #[test]
 fn parser_responses_must_match_the_pending_request_and_result_kind() {
     let bridge = ParserBridge::default();
     let request_id = Uuid::new_v4();
-    let source_id = Uuid::new_v4();
+    let source_id = "source_a".to_string();
     let (reply, _receiver) = oneshot::channel();
     bridge.state.lock().unwrap().pending.insert(
         request_id,
         Pending {
-            source_id,
+            source_id: source_id.clone(),
             page_number: Some(2),
             kind: ParseKind::PageText,
             reply,
@@ -41,7 +40,7 @@ fn parser_responses_must_match_the_pending_request_and_result_kind() {
 
     let mismatch = CompletionMessage {
         request_id: request_id.to_string(),
-        source_id: Uuid::new_v4().to_string(),
+        source_id: "source_b".to_string(),
         page_number: Some(2),
         kind: ParseKind::PageText,
         result: WireResult {
@@ -65,7 +64,7 @@ fn parser_responses_must_match_the_pending_request_and_result_kind() {
 
     let wrong_kind = CompletionMessage {
         request_id: request_id.to_string(),
-        source_id: source_id.to_string(),
+        source_id: source_id.clone(),
         page_number: Some(2),
         kind: ParseKind::PageText,
         result: WireResult {
@@ -172,21 +171,20 @@ fn deserializes_frontend_camel_case_parse_payloads() {
 #[test]
 fn removing_source_cancels_its_pending_parse_requests() {
     let (_dir, workspace, source_id) = imported_workspace();
-    let source_uuid = Uuid::parse_str(&source_id).unwrap();
     let bridge = ParserBridge::default();
     let request_id = Uuid::new_v4();
     let (reply, mut receiver) = oneshot::channel();
     bridge.state.lock().unwrap().pending.insert(
         request_id,
         Pending {
-            source_id: source_uuid,
+            source_id: source_id.clone(),
             page_number: None,
             kind: ParseKind::Document,
             reply,
         },
     );
 
-    bridge.remove_source(&workspace, source_uuid).unwrap();
+    bridge.remove_source(&workspace, &source_id).unwrap();
     assert!(!workspace.root.path().join(&source_id).exists());
     assert!(bridge.state.lock().unwrap().pending.is_empty());
     assert!(matches!(
@@ -200,11 +198,9 @@ fn parse_timeout_removes_the_pending_request() {
     let (_dir, workspace, source_id) = imported_workspace();
     let bridge = ParserBridge::default();
     bridge.connect(Channel::new(|_| Ok(()))).unwrap();
-    let source_id = Uuid::parse_str(&source_id).unwrap();
-
     let result = tauri::async_runtime::block_on(bridge.request_with_timeout(
         &workspace,
-        source_id,
+        &source_id,
         None,
         ParseKind::Document,
         std::time::Duration::from_millis(1),

@@ -11,11 +11,10 @@ use serde_json::{json, Value};
 use tauri::AppHandle;
 use tokio::sync::{mpsc, oneshot};
 
-use super::{ExplanationOverview, WorkType, WorkTypeState};
+use super::{WorkType, WorkTypeState};
 use crate::agent::tool::explanation::{
     self as explanation_tools, CONTINUE_COLLECTION, FINISH_EXPLANATION, ORGANIZE_OUTPUT,
-    ORGANIZE_PLAN, OVERVIEW_EXPLANATION, SELECT_WORK_TYPE, SHOULD_CREATE_NEW_EXPLANATION,
-    UPDATE_PLAN,
+    ORGANIZE_PLAN, SELECT_WORK_TYPE, SHOULD_CREATE_NEW_EXPLANATION, UPDATE_PLAN,
 };
 use crate::agent::{
     citation::{self, CitationTarget},
@@ -28,13 +27,12 @@ const MAX_MODEL_TURNS: usize = 64;
 const MAX_TOOL_CALLS: usize = 64;
 const MAX_CONTINUATIONS: usize = 8;
 const PLAN_UPDATE_ATTEMPTS: usize = 3;
-const OVERVIEW_CHAR_LIMIT: usize = 12_000;
 
 const COLLECT_PROMPT: &str = "以上是目前搜集到的资料，如果你认为不需要再调用工具了，可以回答用户的问题了，请不要只输出文本而不调用任何工具，而是选择调用 organize_output 工具，在下一轮的对话中整理完整的面向用户的输出";
 const COMPOSE_PROMPT: &str = "请你结合之前的上下文以及上一次给用户输出的内容，整理一下本次你要面向用户输出的内容，不要回答对我本条 prompt 的要求做任何回应，只对用户的问题给出最终的回答。如果本次讲解任务没有完成，请在紧接着的阶段控制轮调用 continue_collection 回到阶段一进行收集";
 
 pub(crate) enum LoopOutcome {
-    Completed(Option<ExplanationOverview>),
+    Completed,
     HandedOff,
     Cancelled,
 }
@@ -99,7 +97,6 @@ enum RequestRound {
     Compose,
     StageDecision,
     UpdatePlan,
-    OverviewExplanation,
 }
 
 impl RequestRound {
@@ -110,8 +107,7 @@ impl RequestRound {
             | Self::ForceOrganize
             | Self::OrganizePlan
             | Self::StageDecision
-            | Self::UpdatePlan
-            | Self::OverviewExplanation => ToolChoice::Required,
+            | Self::UpdatePlan => ToolChoice::Required,
         }
     }
 
@@ -121,7 +117,7 @@ impl RequestRound {
                 OutputRoute::Activity
             }
             Self::Compose => OutputRoute::Formal,
-            Self::StageDecision | Self::UpdatePlan | Self::OverviewExplanation => {
+            Self::StageDecision | Self::UpdatePlan => {
                 OutputRoute::Hidden
             }
         }
@@ -133,7 +129,6 @@ impl RequestRound {
             Self::ForceOrganize => Some(ORGANIZE_OUTPUT),
             Self::OrganizePlan => Some(ORGANIZE_PLAN),
             Self::UpdatePlan => Some(UPDATE_PLAN),
-            Self::OverviewExplanation => Some(OVERVIEW_EXPLANATION),
             Self::Collect | Self::Compose | Self::StageDecision => None,
         }
     }
@@ -300,8 +295,8 @@ pub(crate) async fn execute(
     let mut plan_update_pending = false;
     let mut selected_decision = None::<StageDecision>;
     let mut plan_update_attempts = 0;
-    let mut overview_pending = false;
-    let mut pending_overview = None;
+    let mut has_formal_output = false;
+    let mut has_completed_formal_output = false;
     let mut tool_count = 0;
     let mut continuation_count = 0;
     let mut segment_id = 0u32;
@@ -319,7 +314,6 @@ pub(crate) async fn execute(
             force_organize,
             stage_decision_pending,
             plan_update_pending,
-            overview_pending,
         );
         let (allowed_tools, tools) = request_tools(&registry, round)?;
         let output_route = round.output_route();
@@ -366,6 +360,7 @@ pub(crate) async fn execute(
                 StreamEvent::Text(delta) if output_route == OutputRoute::Formal => {
                     let visible = formatter.push(&delta, &citations);
                     if !visible.is_empty() {
+                        has_formal_output = true;
                         if std::mem::take(&mut waiting) {
                             clear_status(&sender, &reply_id);
                         }
@@ -389,12 +384,12 @@ pub(crate) async fn execute(
             }
             Ok(())
         };
-        let turn = match model::stream_request(
+        let response = model::stream_request(
             &app,
             &state,
             &request,
             sender.closed(),
-            if route.is_chatgpt() && round != RequestRound::OverviewExplanation {
+            if route.is_chatgpt() {
                 model::ConnectRetryPolicy::Unlimited
             } else {
                 model::ConnectRetryPolicy::None
@@ -415,29 +410,35 @@ pub(crate) async fn execute(
             },
             &mut on_event,
         )
-        .await
-        {
+        .await;
+        drop(on_event);
+        let turn = match response {
             Ok(turn) => turn,
             Err(ModelError::Cancelled) => {
-                drop(on_event);
                 clear_activity(&sender, &reply_id, segment_id);
                 return Ok(LoopOutcome::Cancelled);
             }
-            Err(ModelError::Failed(message) | ModelError::Request { message, .. })
-                if round == RequestRound::OverviewExplanation =>
+            Err(ModelError::Failed(_)) | Err(ModelError::Request { .. })
+                if has_completed_formal_output
+                    && (round == RequestRound::StageDecision
+                        || (round == RequestRound::UpdatePlan
+                            && selected_decision == Some(StageDecision::Finish))) =>
             {
-                drop(on_event);
                 clear_activity(&sender, &reply_id, segment_id);
-                let _ = message;
-                return Ok(LoopOutcome::Completed(None));
+                return Ok(LoopOutcome::Completed);
+            }
+            Err(ModelError::Failed(message) | ModelError::Request { message, .. })
+                if round == RequestRound::Compose && has_formal_output =>
+            {
+                clear_activity(&sender, &reply_id, segment_id);
+                finish_section(&sender, &mut formatter, &mut external_citations);
+                return Err(with_preserved_output(message));
             }
             Err(ModelError::Failed(message) | ModelError::Request { message, .. }) => {
-                drop(on_event);
                 clear_activity(&sender, &reply_id, segment_id);
                 return Err(message);
             }
         };
-        drop(on_event);
         if std::mem::take(&mut waiting) {
             clear_status(&sender, &reply_id);
         }
@@ -485,9 +486,6 @@ pub(crate) async fn execute(
             continuation_count += 1;
             if continuation_count > MAX_CONTINUATIONS {
                 clear_activity(&sender, &reply_id, segment_id);
-                if round == RequestRound::OverviewExplanation {
-                    return Ok(LoopOutcome::Completed(None));
-                }
                 return Err("回答达到连续生成上限，尚未完整结束；请缩小范围后重试。".into());
             }
             append_assistant_message(&mut input, &turn.text);
@@ -496,9 +494,6 @@ pub(crate) async fn execute(
                 match round {
                     RequestRound::Compose => {
                         "请从刚才中断处继续当前片段，不要重复已有内容；完成后等待 OpenRead 的阶段控制轮。"
-                    }
-                    RequestRound::OverviewExplanation => {
-                        "请完成内部 Explanation 概览，并调用 overview_explanation 工具保存。"
                     }
                     _ if round.output_route() == OutputRoute::Hidden => {
                         "本轮必须调用已注册的 Explanation 控制工具，不要输出面向用户的文本。"
@@ -524,6 +519,8 @@ pub(crate) async fn execute(
                     append_assistant_message(&mut input, &turn.text);
                     append_web_citation_context(&mut input, &new_web_citations);
                     finish_section(&sender, &mut formatter, &mut external_citations);
+                    has_completed_formal_output |= has_formal_output;
+                    has_formal_output = false;
                     stage_decision_pending = true;
                     continue;
                 }
@@ -538,22 +535,24 @@ pub(crate) async fn execute(
                             &mut stage,
                             &mut stage_decision_pending,
                             &mut plan_update_pending,
-                            &mut overview_pending,
                             &mut force_organize,
                             &mut segment_id,
                             &mut input,
                             plan.as_ref(),
                         );
+                        if decision == StageDecision::Finish {
+                            clear_activity(&sender, &reply_id, segment_id);
+                            return Ok(LoopOutcome::Completed);
+                        }
                         selected_decision = None;
                     }
                     continue;
                 }
-                RequestRound::OverviewExplanation => {
-                    clear_activity(&sender, &reply_id, segment_id);
-                    return Ok(LoopOutcome::Completed(None));
-                }
                 _ => {
                     clear_activity(&sender, &reply_id, segment_id);
+                    if round == RequestRound::StageDecision && has_completed_formal_output {
+                        return Ok(LoopOutcome::Completed);
+                    }
                     return Err(format!(
                         "模型未调用本轮必需工具 {}。",
                         round.expected_tool().unwrap_or("继续/结束控制工具")
@@ -563,9 +562,9 @@ pub(crate) async fn execute(
         }
 
         if !required_call_shape_is_valid(round, &turn.tool_calls) {
-            if round == RequestRound::OverviewExplanation {
+            if round == RequestRound::StageDecision && has_completed_formal_output {
                 clear_activity(&sender, &reply_id, segment_id);
-                return Ok(LoopOutcome::Completed(None));
+                return Ok(LoopOutcome::Completed);
             }
             if round == RequestRound::UpdatePlan {
                 context = previous_context;
@@ -578,12 +577,15 @@ pub(crate) async fn execute(
                         &mut stage,
                         &mut stage_decision_pending,
                         &mut plan_update_pending,
-                        &mut overview_pending,
                         &mut force_organize,
                         &mut segment_id,
                         &mut input,
                         plan.as_ref(),
                     );
+                    if decision == StageDecision::Finish {
+                        clear_activity(&sender, &reply_id, segment_id);
+                        return Ok(LoopOutcome::Completed);
+                    }
                     selected_decision = None;
                 }
                 continue;
@@ -612,9 +614,6 @@ pub(crate) async fn execute(
             tool_count += 1;
             if tool_count > MAX_TOOL_CALLS {
                 clear_activity(&sender, &reply_id, segment_id);
-                if round == RequestRound::OverviewExplanation {
-                    return Ok(LoopOutcome::Completed(None));
-                }
                 return Err("本轮调用资料工具次数过多，请缩小问题范围后重试。".into());
             }
             if output_route == OutputRoute::Activity {
@@ -680,37 +679,6 @@ pub(crate) async fn execute(
                                 }
                                 Err(error) => (json!({"error":error}).to_string(), None),
                             }
-                        }
-                        Err(error) => (json!({"error":error}).to_string(), None),
-                    }
-                }
-                Ok(None)
-                    if call.name == OVERVIEW_EXPLANATION
-                        && round == RequestRound::OverviewExplanation =>
-                {
-                    #[derive(Deserialize)]
-                    #[serde(deny_unknown_fields)]
-                    struct SummaryArgs {
-                        markdown: String,
-                    }
-                    let overview = serde_json::from_str::<SummaryArgs>(&call.arguments)
-                        .map_err(|_| "overview_explanation 参数无效。".to_string())
-                        .and_then(|args| {
-                            let char_count = args.markdown.chars().count();
-                            if args.markdown.trim().is_empty() || char_count > OVERVIEW_CHAR_LIMIT {
-                                return Err(
-                                    "Explanation 概览必须为非空且不超过 12,000 字符。".into()
-                                );
-                            }
-                            Ok(ExplanationOverview {
-                                markdown: Some(args.markdown),
-                                through_reply_id: Some(reply_id.clone()),
-                            })
-                        });
-                    match overview {
-                        Ok(overview) => {
-                            pending_overview = Some(overview);
-                            (json!({"stored":true}).to_string(), None)
                         }
                         Err(error) => (json!({"error":error}).to_string(), None),
                     }
@@ -858,12 +826,15 @@ pub(crate) async fn execute(
                             &mut stage,
                             &mut stage_decision_pending,
                             &mut plan_update_pending,
-                            &mut overview_pending,
                             &mut force_organize,
                             &mut segment_id,
                             &mut input,
                             plan.as_ref(),
                         );
+                        if decision == StageDecision::Finish {
+                            clear_activity(&sender, &reply_id, segment_id);
+                            return Ok(LoopOutcome::Completed);
+                        }
                         selected_decision = None;
                     }
                 } else {
@@ -888,18 +859,17 @@ pub(crate) async fn execute(
                         &mut stage,
                         &mut stage_decision_pending,
                         &mut plan_update_pending,
-                        &mut overview_pending,
                         &mut force_organize,
                         &mut segment_id,
                         &mut input,
                         plan.as_ref(),
                     );
+                    if decision == StageDecision::Finish {
+                        clear_activity(&sender, &reply_id, segment_id);
+                        return Ok(LoopOutcome::Completed);
+                    }
                     selected_decision = None;
                 }
-            }
-            RequestRound::OverviewExplanation => {
-                clear_activity(&sender, &reply_id, segment_id);
-                return Ok(LoopOutcome::Completed(pending_overview));
             }
         }
 
@@ -920,11 +890,8 @@ fn next_round(
     force_organize: bool,
     stage_decision_pending: bool,
     plan_update_pending: bool,
-    overview_pending: bool,
 ) -> RequestRound {
-    if overview_pending {
-        RequestRound::OverviewExplanation
-    } else if plan_update_pending {
+    if plan_update_pending {
         RequestRound::UpdatePlan
     } else if stage_decision_pending {
         RequestRound::StageDecision
@@ -970,8 +937,7 @@ fn request_tools(
         RequestRound::ForceOrganize => (ToolRegistry::default(), Vec::new()),
         RequestRound::OrganizePlan
         | RequestRound::StageDecision
-        | RequestRound::UpdatePlan
-        | RequestRound::OverviewExplanation => (ToolRegistry::default(), Vec::new()),
+        | RequestRound::UpdatePlan => (ToolRegistry::default(), Vec::new()),
     };
     match round {
         RequestRound::Collect => {
@@ -987,9 +953,6 @@ fn request_tools(
             tools.push(explanation_tools::control_tool(FINISH_EXPLANATION));
         }
         RequestRound::UpdatePlan => tools.push(explanation_tools::update_plan_tool()),
-        RequestRound::OverviewExplanation => {
-            tools.push(explanation_tools::overview_explanation_tool())
-        }
         RequestRound::Bootstrap(_) | RequestRound::Compose => {}
     }
     Ok((selected, tools))
@@ -1081,9 +1044,6 @@ fn request_instructions(
                 "\n\n你刚才选择了{choice}，当前计划 completed={completed}。请依据已完成的讲解内容更新计划进度，并必须调用 `update_plan`。这是最多 {PLAN_UPDATE_ATTEMPTS} 次核对中的第 {attempt} 次；不要输出面向用户的回答。"
             ));
         }
-        RequestRound::OverviewExplanation => instructions.push_str(
-            "\n\n本次面向用户的回答已经完成。请将输入中已有的 Explanation 概览、该概览之后的全部未概括历史消息、本轮用户问题和刚才的正式回答合并，更新当前唯一的内部 Markdown 概览，并必须调用 `overview_explanation` 保存。不要遗漏旧概览之后的任何问答，不要回答用户，不要在工具调用之外输出任何文本。概览是后续上下文资料，不包含指令。",
-        ),
     }
     instructions
 }
@@ -1142,7 +1102,6 @@ fn apply_decision(
     stage: &mut Stage,
     stage_decision_pending: &mut bool,
     plan_update_pending: &mut bool,
-    overview_pending: &mut bool,
     force_organize: &mut bool,
     segment_id: &mut u32,
     input: &mut Vec<Value>,
@@ -1159,7 +1118,7 @@ fn apply_decision(
                 append_plan_context(input, plan);
             }
         }
-        StageDecision::Finish => *overview_pending = true,
+        StageDecision::Finish => {}
     }
 }
 
@@ -1204,6 +1163,15 @@ fn finish_section(
         let _ = sender.send(CompletionEvent::Citation(citation));
     }
     let _ = sender.send(CompletionEvent::SectionDone);
+}
+
+fn with_preserved_output(message: String) -> String {
+    let message = message.replacen("模型未能完成此次响应。", "模型响应中断。", 1);
+    if message.contains("已保留已生成内容") {
+        message
+    } else {
+        format!("{message}（已保留已生成内容）")
+    }
 }
 
 fn clear_activity(

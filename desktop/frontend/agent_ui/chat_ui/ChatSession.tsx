@@ -73,7 +73,7 @@ function activityLabel(kind: string, name: string) {
 export function ChatSession({ connection, models, defaultPreferenceKey, modelSource, reasoningEffort,
   onReasoningEffortChange, theme, tabKey, initialThread, autoSend, annotationContext, annotationMarks = [],
   onCitationClick, onCreateAnnotation, onOpenAnnotation, onHandoff, onRetryHandoff,
-  onThreadIdChange, onThreadsChange }: ChatSessionProps) {
+  onThreadIdChange, onThreadsChange, onGenerationChange, inputLocked = false, allowOfferResolution = false }: ChatSessionProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingThread, setLoadingThread] = useState(!!initialThread);
   const [activity, setActivity] = useState<Activity>();
@@ -92,6 +92,12 @@ export function ChatSession({ connection, models, defaultPreferenceKey, modelSou
   const autoSendStarted = useRef(false);
   const resolvingOfferRef = useRef(false);
   const [failedHandoff, setFailedHandoff] = useState<ExplanationHandoff>();
+  const [autoSendPending, setAutoSendPending] = useState(!!autoSend);
+
+  useEffect(() => {
+    onGenerationChange(tabKey, generating || resolvingOffer || autoSendPending);
+    return () => onGenerationChange(tabKey, false);
+  }, [autoSendPending, generating, onGenerationChange, resolvingOffer, tabKey]);
 
   const setThreadId = useCallback((id: string | null) => {
     threadRef.current = id;
@@ -239,8 +245,8 @@ export function ChatSession({ connection, models, defaultPreferenceKey, modelSou
     }
   }, [onHandoff, refreshThreads, setThreadId, upsertMessage]);
 
-  const sendMessage = useCallback(async (text: string, model: string, newThread = false): Promise<boolean> => {
-    if (!text.trim() || !model || controller.current) return false;
+  const sendMessage = useCallback(async (text: string, model: string, newThread = false): Promise<void> => {
+    if (!text.trim() || !model || controller.current) return;
     const pendingId = `pending:${crypto.randomUUID()}`;
     setMessages((current) => [...current, { id: pendingId, role: "user", parts: [{ text, citations: [] }], pending: true }]);
     setError("");
@@ -269,14 +275,12 @@ export function ChatSession({ connection, models, defaultPreferenceKey, modelSou
       if (streamFailed) {
         setMessages((current) => current.filter((item) => item.id !== pendingId || !item.pending));
         if (newThread && autoSend?.text === text) setFailedHandoff({ text, model });
-        return false;
+        return;
       }
-      return true;
     } catch (cause) {
       setMessages((current) => current.filter((item) => item.id !== pendingId || !item.pending));
       if (!abortController.signal.aborted) setError(errorMessage(cause));
       if (newThread && autoSend?.text === text) setFailedHandoff({ text, model });
-      return false;
     } finally {
       if (controller.current === abortController) controller.current = undefined;
       setGenerating(false);
@@ -316,7 +320,7 @@ export function ChatSession({ connection, models, defaultPreferenceKey, modelSou
   useEffect(() => {
     if (!autoSend || autoSendStarted.current) return;
     autoSendStarted.current = true;
-    void sendMessage(autoSend.text, autoSend.model, true);
+    void sendMessage(autoSend.text, autoSend.model, true).finally(() => setAutoSendPending(false));
   }, [autoSend, sendMessage]);
 
   useEffect(() => () => {
@@ -367,7 +371,7 @@ export function ChatSession({ connection, models, defaultPreferenceKey, modelSou
 
   const displayStatus = assistantStatus ? { status: assistantStatus.text, text: "" }
     : activity ? { status: activity.status, text: activity.text } : undefined;
-  const composerDisabled = models.length === 0 || resolvingOffer || loadingThread;
+  const composerDisabled = models.length === 0 || resolvingOffer || loadingThread || inputLocked;
 
   return <section className="chat-session" data-chat-theme={theme} data-chat-session={tabKey} aria-label="OpenRead 对话">
     <ChatMessageList messages={messages} activity={displayStatus} streamingMessageId={streamingMessageId} annotationMarks={annotationMarks}
@@ -376,11 +380,11 @@ export function ChatSession({ connection, models, defaultPreferenceKey, modelSou
     {offer && <div className="chat-offer" role="group" aria-label="新建 Explanation 对话">
       {error && <span className="chat-offer-error" role="alert">{error}</span>}
       <span>要把这条问题放到新的 Explanation 对话吗？</span>
-      <button type="button" disabled={resolvingOffer} onClick={() => void resolveOffer(true)}>{resolvingOffer ? "正在处理…" : "新开对话"}</button>
-      <button type="button" disabled={resolvingOffer} onClick={() => void resolveOffer(false)}>暂不</button>
+      <button type="button" disabled={resolvingOffer || (inputLocked && !allowOfferResolution)} onClick={() => void resolveOffer(true)}>{resolvingOffer ? "正在处理…" : "新开对话"}</button>
+      <button type="button" disabled={resolvingOffer || (inputLocked && !allowOfferResolution)} onClick={() => void resolveOffer(false)}>暂不</button>
     </div>}
     {!offer && (error || failedHandoff) && <div className="chat-error" role="alert">{error || "新建对话未能自动完成，原问题已保留。"}
-      {failedHandoff && <button type="button" onClick={() => void retryHandoff()}>重试新建并发送</button>}
+      {failedHandoff && <button type="button" disabled={inputLocked} onClick={() => void retryHandoff()}>重试新建并发送</button>}
     </div>}
     <ChatComposer models={models} defaultPreferenceKey={defaultPreferenceKey} modelSource={modelSource}
       reasoningEffort={reasoningEffort} onReasoningEffortChange={onReasoningEffortChange}

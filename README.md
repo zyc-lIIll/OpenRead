@@ -9,7 +9,7 @@ OpenRead 是面向多学科阅读任务的 Windows 桌面阅读器。用户在�
 | 文档 | 说明 |
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | 开工阅读、代码放置、协作施工和安全约定 |
-| [ACR 格式草案](ACR/README.md) · [ACR 后端](desktop/backend/acr/README.md) | ACR 产品公约和未来读写实现 |
+| [ACR v1 文件公约](ACR/README.md) · [ACR 后端](desktop/backend/acr/README.md) | ZIP/JSON 档案格式和当前导入、导出实现 |
 | [Agent 总览](desktop/backend/agent/README.md) · [统一模型请求与响应](desktop/backend/agent/model/README.md) | Agent 共用接口、显示公约和服务商协议边界 |
 | [Source 初始化](desktop/backend/agent/initial/README.md) · [Explanation](desktop/backend/agent/explanation/README.md) · [Annotation Agent](desktop/backend/agent/annotation/README.md) | 对话与初始化工作流 |
 | [Agent 工具](desktop/backend/agent/tool/README.md) · [Explanation 工具](desktop/backend/agent/tool/explanation/README.md) · [Source 上下文](desktop/backend/agent/tool/source/README.md) · [共用阅读 skills](desktop/backend/agent/skill/README.md) · [Explanation skills](desktop/backend/agent/skill/explanation/README.md) | 共用工具、Agent 专属工具和提示词内容 |
@@ -20,22 +20,22 @@ OpenRead 是面向多学科阅读任务的 Windows 桌面阅读器。用户在�
 
 ## ACR 文件
 
-ACR（Annotation Co-Reading）是 OpenRead 计划提供的开放阅读档案格式。`.acr` 目标文件使用 ZIP 容器和 JSON 元数据，携带原始 Source、主对话、Explanation 文档及版本、Annotation 便签和完整讨论关系，以及截图等阅读附件。稳定定位使用来源 ID 和适合文件格式的锚点。运行期的临时引用编号不能充当持久 ID。
+ACR（Annotation Co-Reading）是 OpenRead 的开放阅读档案格式。`.acr` 使用 ZIP 容器和根目录 `manifest.json` 控制的 JSON 结构，保存 PDF/Markdown 原始 Source、对话、Explanation 文档版本、Annotation 便签关系和阅读附件。Markdown 批注锚点以原始 UTF-8 字节范围定位；运行期引用编号不能充当持久 ID。
 
-兼容阅读器应能在没有原文件目录、账号或缓存时重现档案中的阅读内容。ACR 不保存 OAuth token 或 API Key。读入时要校验容器、版本、路径和引用关系并限制解包大小；写入失败时保留旧文件。容器结构和关系仍是草案，应用尚未实现 ACR 导入或导出。详细约定见 [ACR 格式草案](ACR/README.md)。
+兼容阅读器应能在没有原文件目录、账号或缓存时重现档案中的阅读内容。ACR 不保存 OAuth token、API Key、隐藏推理或模型路由 ID。OpenRead 已实现受支持子集的 ACR v1 导入和导出；讲解文档版本、便签正文和附件尚未实现，导入遇到这些内容会拒绝档案。完整字段、关系和安全边界见 [ACR v1 文件公约](ACR/README.md)。
 
 ## 当前实现与项目目标
 
 | 模块 | 当前状态 |
 | --- | --- |
 | 桌面工作区 | Tauri 欢迎页、设置和全屏 Source/Explanation 双栏阅读台已实现；左上角 OpenRead 标志打开设置，Source 初始化或对话生成期间也可切换，后台 Reader 保持挂载。左侧窄轨道显示当前可见 Source 锚点的批注编号与聚合数量。会话与 Source 工作区仅在当前运行期存在。 |
-| PDF Source | 已实现 PDF 导入、阅读、按页文字解析和页面图像。Markdown 标题、章节及图片源锚点解析已实现，Markdown 文件导入和阅读尚未实现。 |
-| Source 初始化 | 已实现 PDF 分段概览。使用页面文字和图像请求模型，最终概览还包括供 Explanation 参考的逻辑分段建议。概览保存在前后端内存中，不持久化。 |
-| Explanation | 已实现五类 work_type、开放 skill 按需获取、固定启动工具顺序、计划核对、双阶段输出控制、按需搜索、可点击引用、线程内摘要压缩和运行期多 thread 标签。标签可删除，切换标签时其他会话继续生成。讲解文档版本及跨会话保存尚未实现。 |
-| Annotation | PDF Source 或 OpenRead 聊天消息中的文字选区可打开跨双栏的可拖动、可缩放原生浮窗；收起后锚点保留淡标记，PDF 标记靠 Source 左边界显示，聊天标记位于对应消息行左侧。邻近标记合并成数量气泡并可从列表恢复会话；确认删除会移除标记和运行期 thread。Annotation Agent 以 auto 工具选择处理首轮上下文和后续对话；便签、附件和跨运行期持久化尚未实现。 |
+| Source | 已实现 PDF 导入、阅读、按页文字解析和页面图像；`.md` / `.markdown` 导入、GFM/TeX 阅读和 Markdown 文本选区 Annotation 也已实现。Markdown 原始 HTML 不执行；相对资源导入、概览初始化和 Agent 全文读取尚未实现。 |
+| Source 初始化 | 已实现全文概览。后端将 PDF 全部可提取文字连同总页数一次性交给模型，并最多附加前 8 页图像；不按页面分段更新。概览含文章脉络和推荐讲解分段，保存在前后端内存中，不持久化。 |
+| Explanation | 已实现五类 work_type、开放 skill 按需获取、固定启动工具顺序、计划核对、双阶段输出控制、按需搜索、可点击引用和运行期多 thread 标签。回答完成后直接结束；ChatKit 保留完整可见历史，并在后续请求中提供该历史。标签可删除，切换标签时其他会话继续生成。讲解文档版本及跨会话保存尚未实现。 |
+| Annotation | PDF/Markdown Source 或 OpenRead 聊天消息中的文字选区可打开跨双栏的可拖动、可缩放原生浮窗；Markdown 锚点保存 UTF-8 字节 SourceRange。收起后锚点保留标记；PDF 标记靠 Source 左边界显示，Markdown 标记按锚点所在行显示，聊天标记位于对应消息行左侧。邻近 Source 标记合并成数量气泡并可从列表恢复会话；确认删除会移除标记和运行期 thread。每条用户消息由 Annotation Agent 从阶段一开始：共用工具与 Annotation 专属 `organize_output` 默认 auto；若阶段一无本机函数调用且无搜索进度，则追加一次 required organizer 请求。阶段一文字只作临时 Activity，阶段二以 Delta 输出正文。ChatGPT 路由可联网搜索，阶段一搜索引用目录进入后续模型上下文。便签、附件和跨运行期持久化尚未实现。 |
 | 模型和账号 | 支持恢复 ChatGPT 登录和上次的账号模型列表，启动时刷新目录。API 服务商模型来自本机配置。Explanation 的 ChatGPT 连接失败时可持续重连，用户可终止回复。Windows 安装环境中的登录、授权和真实模型请求仍待验收。 |
-| ACR 与其他格式 | ACR 读写和 PDF 以外的文件导入尚未实现。TXT、EPUB、DOC/DOCX、PPT/PPTX 为产品目标。 |
-| Windows 安装包 | 2026-12-02 已从当前工作区生成 0.1.0 x64 未签名 NSIS 本地包；尚未安装验收，也不代表真实登录、额度授权或模型请求已验收。 |
+| ACR 与其他格式 | 已实现受支持子集的 ZIP/JSON ACR v1 导入和整个运行期工作区导出，包含 PDF/Markdown Source、概览、对话、引用和 PDF/Markdown/对话批注锚点。Markdown 原件限制 16 MiB 且要求有效 UTF-8；批注范围按 UTF-8 字节验证。讲解文档版本、附件和便签正文不受支持，遇到会拒绝档案。移除 Source 后旧对话仍保留正文，导出时省略其失效引用。TXT、EPUB、DOC/DOCX、PPT/PPTX 为产品目标。 |
+| Windows 安装包 | NSIS 使用圆角应用图标，并注册当前用户 `.acr` 文件关联和专用 ACR 图标；双击通过 `--open-acr` 在独立窗口打开。推送 `v*` 标签会运行 Windows x64 发布工作流并附加安装包与 SHA256。0.1.0 安装包未签名；安装器关联/卸载、真实登录、额度授权和模型请求仍需按用户环境分别验收。 |
 
 本页将当前行为、产品目标和格式草案分开标注。目标或草案内容不代表已实现功能。
 
@@ -58,24 +58,25 @@ desktop/
     agent/
       model/                          统一模型请求和 Responses / Chat Completions 适配
       tool/                           共用工具注册、调度和 Source 上下文读取
+        annotation/                    Annotation 专属阶段控制
         explanation/                  Explanation 专属工具
         markdown.rs                   按白名单加载内置 Markdown 指引
       initial/                        Source 概览初始化流水线
       skill/                          多 Agent 共用的开放 skills
         explanation/                  Explanation 专属工作流指引
       explanation/                    Explanation 入口、基础提示词和独立 loop
-      annotation/                     Annotation 首轮上下文、短 prompt 与独立 auto-tool loop
+      annotation/                     Annotation 首轮上下文、Markdown prompt 与独立双阶段 loop
       chatkit.rs                      本机 ChatKit 协议与运行期线程
       citation.rs                     流式引用标记解析和正文位置计算
     source/                           导入原件、格式解析和稳定锚点
     providers/                        本机 API 服务商配置
     ai-verification/                  ChatGPT 登录和额度授权
-    acr/                              ACR 读写目标，目前未实现
-ACR/                                  开放格式草案
+    acr/                              ACR ZIP/JSON 工作区导入与导出
+ACR/                                  开放文件公约
 tests/                                后端、前端和协议测试
 ```
 
-PDF 页码从 1 开始且包含封面，页内矩形以页面左上角归一化。Markdown 源范围使用从 0 开始的 UTF-8 字节偏移，标题层级作为章节锚点。缩放、滚动和屏幕像素不作为持久定位信息。前后端职责、凭据和输入边界详见 [AGENTS.md](AGENTS.md) 及对应模块 README。
+PDF 页码从 1 开始且包含封面，页内矩形以页面左上角归一化。Markdown 源范围使用从 0 开始、左闭右开的 UTF-8 字节偏移；Annotation 保留该范围，标题层级作为解析出的章节锚点。缩放、滚动和屏幕像素不作为持久定位信息。前后端职责、凭据和输入边界详见 [AGENTS.md](AGENTS.md) 及对应模块 README。
 
 ### 技术栈
 
@@ -148,13 +149,15 @@ ChatGPT 路由可按需联网搜索。API Key 路由没有通用搜索实现，�
 
 Explanation 是围绕当前 Source 的主对话 Agent。它可以回答独立知识问题、讲解材料、伴读讨论或回顾。需要证据时先读概览，再按需回读 PDF 页面；引用从流式正文标记转换为可点击的 PDF 页或网页注释。
 
-新 thread 的首次消息依次 required 调用 `list_sources`、`get_overview`、`select_work_type`。已有 thread 的后续消息在概览后增加 required 的 `should_create_new_explanation` 建议轮；接受建议会结束当前 loop，并在新的 Explanation 标签中自动发送原问题和模型，拒绝后继续 work_type 选择。每个标签保留独立运行期 thread 和 OpenRead Chat UI，会话切换不会中断其他会话的生成。后续阶段一工具设为 auto；source 讲解和复盘会先建立本轮计划。阶段二完成正文后另有 required 的继续/结束控制轮；最终结束时以隐藏的 `overview_explanation` 更新当前线程唯一摘要，后续模型请求用摘要替代已概括的旧历史，前端仍保留完整显示记录。线程、work_type 和概览只在进程内存中。实现流程、上下文组装和阶段控制见[Explanation README](desktop/backend/agent/explanation/README.md)。
+新 thread 的首次消息依次 required 调用 `list_sources`、`get_overview`、`select_work_type`。已有 thread 的后续消息在概览后增加 required 的 `should_create_new_explanation` 建议轮；接受建议会结束当前 loop，并在新的 Explanation 标签中自动发送原问题和模型，拒绝后继续 work_type 选择。每个标签保留独立运行期 thread 和 OpenRead Chat UI，会话切换不会中断其他会话的生成。后续阶段一工具设为 auto；source 讲解和复盘会先建立本轮计划。阶段二完成正文后另有 required 的继续/结束控制轮；选择结束并完成必要的计划核对后直接结束回复，不生成隐藏对话总结。后续模型请求使用 ChatKit 保存的完整可见历史。线程与 work_type 只在进程内存中。实现流程、上下文组装和阶段控制见[Explanation README](desktop/backend/agent/explanation/README.md)。
 
 ## Annotation
 
 Annotation 的目标入口包括选中文字或完整公式、PDF 页面及页面区域。它与锚点分开管理浮窗屏幕位置，允许关闭后恢复讨论、从回复继续追问，并把完整讨论整理为 `comment` 或 `question` 便签。用户无需事先选择便签类型。便签需要关联回完整讨论，ACR 也要保存锚点和关系。
 
-当前前端支持从 PDF Source、Explanation 消息和 Annotation 消息选择文字后打开 Annotation 浮窗。浮窗可以跨 Source/Explanation 两栏移动、从四边和角缩放；收起后锚点保留淡标记，PDF 标记贴近 Source 左侧边界，聊天标记落在对应消息行左侧；邻近标记按实际位置合并成数量气泡。Annotation 首条模型输入包含选区附近最多各 150 个字符及用户问题，Source 锚点会把概览加入 instructions，聊天锚点会快照父 thread 的公开对话；这些上下文不显示在用户消息气泡中。后续消息只提交用户输入。会话仅存在当前运行期；便签整理、附件和持久化仍未实现。后端行为见[Annotation Agent README](desktop/backend/agent/annotation/README.md)，前端边界见 [Annotation UI README](desktop/frontend/agent_ui/annotation_ui/README.md)。
+当前前端支持从 PDF/Markdown Source、Explanation 消息和 Annotation 消息选择文字后打开 Annotation 浮窗。Markdown 批注保存 UTF-8 字节 SourceRange；浮窗收起后，活动 Markdown Source 上的所在行保留编号标记。PDF 标记贴近 Source 左侧边界，聊天标记落在对应消息行左侧；邻近 Source 标记按实际位置合并成数量气泡。聊天选择会附带锚点前后各最多 150 个字符；PDF Source 概览、Markdown 锚点附近原文或父 thread 的公开对话快照加入模型上下文，不显示在用户消息气泡中。Markdown 全文概览和 Agent 全文读取尚未实现。
+
+Annotation 对每条用户消息执行自己的双阶段流程。阶段一以 `Auto` 提供全部共用工具和 Annotation 专属 `organize_output`；若本轮无本机函数调用且无 ChatGPT 搜索进度，Agent 保留原问题并追加一次只开放 organizer 的 `Required` 请求。搜索-only 轮次会继续阶段一 Auto 请求。阶段一的模型文字只作为临时 Activity。有效 organizer 调用进入阶段二，后者继续使用完整 thread input 与共用工具，以 `Delta` 输出正式正文。ChatGPT 路由在两个阶段都可使用 `web_search`；阶段一得到的网页引用作为隐藏引用目录供阶段二正文引用。每条后续用户消息重新从阶段一开始。会话仅存在当前运行期；便签整理、附件和持久化仍未实现。后端行为见[Annotation Agent README](desktop/backend/agent/annotation/README.md)，前端边界见 [Annotation UI README](desktop/frontend/agent_ui/annotation_ui/README.md)。
 
 ## Windows 构建与发布
 
@@ -215,6 +218,6 @@ Write-Host "安装包：$installer"
 Remove-Item -LiteralPath $build -Recurse -Force
 ```
 
-安装包位于 `$env:CARGO_TARGET_DIR\release\bundle\nsis\`。构建目录和验收文件放在系统临时目录。未签名本地包不代表正式发布。真实登录、额度授权和模型请求需要分别从用户入口验收。
+安装包位于 `$env:CARGO_TARGET_DIR\release\bundle\nsis\`。构建目录和验收文件放在系统临时目录。推送与 Tauri/Cargo/npm 版本一致的 `v*` 标签，会由 [Windows 发布工作流](.github/workflows/release.yml)构建 NSIS x64 安装包并发布安装包及 SHA256；该工作流从 [CHANGELOG](CHANGELOG.md) 读取对应版本说明。安装包未做 Authenticode 签名，Windows 可能显示安全提示。真实登录、额度授权和模型请求需要分别从用户入口验收。
 
-正式安装包计划通过 [GitHub Releases](https://github.com/zyc-lIIll/OpenRead/releases) 分发。聊天前端使用本机 WebView 组件，不需 ChatKit origin 登记；本机聊天传输及凭据边界见 [Chat UI README](desktop/frontend/agent_ui/chat_ui/README.md)。
+正式安装包通过 [GitHub Releases](https://github.com/zyc-lIIll/OpenRead/releases) 分发。聊天前端使用本机 WebView 组件，不需 ChatKit origin 登记；本机聊天传输及凭据边界见 [Chat UI README](desktop/frontend/agent_ui/chat_ui/README.md)。

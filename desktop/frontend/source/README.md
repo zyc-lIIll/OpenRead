@@ -5,6 +5,6 @@
 ## 子模块和状态
 
 - [`PDF/`](PDF/README.md) 实现已支持的 PDF 阅读、页码与缩放状态、文字选区及区域图像接口。整页/框选入口尚未实现。
-- [`markdown/`](markdown/README.md) 使用 `MarkdownRenderer.tsx` 呈现 Source 初始化概览的 Markdown / TeX。Markdown Source 文件导入和独立阅读器尚未实现。
+- [`markdown/`](markdown/README.md) 使用 `MarkdownRenderer.tsx` 呈现 Markdown / TeX 概览、聊天内容和 Markdown Source 正文。Reader 按导入时的格式字段展示 PDF 或 Markdown；Source 选区回传 UTF-8 字节范围，Reader 负责创建 Annotation 和恢复活动 Source 上的折叠标记。
 
-未来各格式为 Annotation 提供文字、公式、页面或矩形区域上下文，以及各自稳定锚点。所有格式计划支持区域选择，但持久定位使用格式原生结构，不能统一强加 PDF 页码模型。屏幕位置与稳定锚点分别处理。
+PDF 与 Markdown 已可通过文字选区打开 Annotation。Markdown 选择使用原文 UTF-8 字节范围，PDF 使用页码和归一化页内矩形；屏幕位置与稳定锚点分别处理。Markdown 图片相对资源、概览初始化和 Agent 全文读取尚未实现。

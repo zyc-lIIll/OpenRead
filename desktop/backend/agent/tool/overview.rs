@@ -1,9 +1,7 @@
 use serde_json::{json, Value};
-use uuid::Uuid;
-
 use crate::source::Workspace;
 
-pub fn get(workspace: &Workspace, id: Uuid) -> Result<Value, String> {
+pub fn get(workspace: &Workspace, id: &str) -> Result<Value, String> {
     let source = workspace.source_name(id)?;
     let markdown = workspace
         .overview(id)?

@@ -90,7 +90,7 @@ struct CompletionMessage {
 }
 
 struct Pending {
-    source_id: Uuid,
+    source_id: String,
     page_number: Option<u32>,
     kind: ParseKind,
     reply: oneshot::Sender<Result<ParseData, String>>,
@@ -122,7 +122,7 @@ pub struct ParserBridge {
 }
 
 impl ParserBridge {
-    pub fn remove_source(&self, workspace: &Workspace, id: Uuid) -> Result<(), String> {
+    pub fn remove_source(&self, workspace: &Workspace, id: &str) -> Result<(), String> {
         let _gate = self.gate.lock().map_err(|_| "PDF 服务不可用。")?;
         workspace.remove(id)?;
         let mut state = self.state.lock().map_err(|_| "PDF 服务不可用。")?;
@@ -147,7 +147,7 @@ impl ParserBridge {
     fn complete(&self, message: CompletionMessage) -> Result<(), String> {
         let request_id =
             Uuid::parse_str(&message.request_id).map_err(|_| "无效的 PDF 解析请求 ID。")?;
-        let source_id = Uuid::parse_str(&message.source_id).map_err(|_| "无效的 Source ID。")?;
+        let source_id = message.source_id;
         let mut state = self.state.lock().map_err(|_| "PDF 服务不可用。")?;
         let Some(pending) = state.pending.get(&request_id) else {
             // Timed-out, removed, or duplicate/stale responses have no effect.
@@ -176,7 +176,7 @@ impl ParserBridge {
     async fn request(
         &self,
         workspace: &Workspace,
-        source_id: Uuid,
+        source_id: &str,
         page_number: Option<u32>,
         kind: ParseKind,
     ) -> Result<ParseData, String> {
@@ -187,7 +187,7 @@ impl ParserBridge {
     async fn request_with_timeout(
         &self,
         workspace: &Workspace,
-        source_id: Uuid,
+        source_id: &str,
         page_number: Option<u32>,
         kind: ParseKind,
         timeout: Duration,
@@ -203,7 +203,7 @@ impl ParserBridge {
             state.pending.insert(
                 request_id,
                 Pending {
-                    source_id,
+                    source_id: source_id.to_owned(),
                     page_number,
                     kind,
                     reply,
@@ -213,7 +213,7 @@ impl ParserBridge {
         };
         let request = ParseRequest {
             request_id: request_id.to_string(),
-            source_id: source_id.to_string(),
+            source_id: source_id.to_owned(),
             page_number,
             kind,
         };
@@ -299,9 +299,8 @@ pub async fn pdf_file_size(
     workspace: tauri::State<'_, Workspace>,
     source_id: String,
 ) -> Result<u64, String> {
-    let id = Uuid::parse_str(&source_id).map_err(|_| "无效的 Source ID。")?;
     let workspace = (*workspace).clone();
-    tauri::async_runtime::spawn_blocking(move || workspace.file_size(id))
+    tauri::async_runtime::spawn_blocking(move || workspace.file_size(&source_id))
         .await
         .map_err(|_| "无法读取 PDF 文件。")?
 }
@@ -313,10 +312,9 @@ pub async fn pdf_read_range(
     offset: u64,
     length: usize,
 ) -> Result<Response, String> {
-    let id = Uuid::parse_str(&source_id).map_err(|_| "无效的 Source ID。")?;
     let workspace = (*workspace).clone();
     let bytes =
-        tauri::async_runtime::spawn_blocking(move || workspace.read_range(id, offset, length))
+        tauri::async_runtime::spawn_blocking(move || workspace.read_range(&source_id, offset, length))
             .await
             .map_err(|_| "无法读取 PDF 文件。")??;
     Ok(Response::new(bytes))
@@ -384,9 +382,8 @@ pub async fn read_document(
     workspace: &Workspace,
     source_id: &str,
 ) -> Result<DocumentInfo, String> {
-    let id = Uuid::parse_str(source_id).map_err(|_| "无效的 Source ID。")?;
     match bridge
-        .request(workspace, id, None, ParseKind::Document)
+        .request(workspace, source_id, None, ParseKind::Document)
         .await?
     {
         ParseData::Document { page_count } if page_count > 0 => Ok(DocumentInfo {
@@ -406,9 +403,8 @@ pub async fn read_page(
     if page_number == 0 {
         return Err("PDF 页码从 1 开始。".into());
     }
-    let id = Uuid::parse_str(source_id).map_err(|_| "无效的 Source ID。")?;
     match bridge
-        .request(workspace, id, Some(page_number), ParseKind::PageText)
+        .request(workspace, source_id, Some(page_number), ParseKind::PageText)
         .await?
     {
         ParseData::Page {
@@ -437,9 +433,8 @@ pub async fn read_page_image(
     if page_number == 0 {
         return Err("PDF 页码从 1 开始。".into());
     }
-    let id = Uuid::parse_str(source_id).map_err(|_| "无效的 Source ID。")?;
     match bridge
-        .request(workspace, id, Some(page_number), ParseKind::PageImage)
+        .request(workspace, source_id, Some(page_number), ParseKind::PageImage)
         .await?
     {
         ParseData::PageImage { data_url } => Ok(data_url),

@@ -27,12 +27,6 @@ pub(crate) struct WorkTypeState {
     selected: Option<WorkType>,
 }
 
-#[derive(Default)]
-pub(crate) struct ExplanationOverview {
-    pub(crate) markdown: Option<String>,
-    pub(crate) through_reply_id: Option<String>,
-}
-
 impl WorkTypeState {
     pub(crate) fn for_message(message_id: String) -> Self {
         Self {
@@ -120,7 +114,7 @@ pub(crate) async fn stream(
     is_follow_up: bool,
     reply_id: String,
     sender: mpsc::UnboundedSender<CompletionEvent>,
-) -> Result<Option<ExplanationOverview>, String> {
+) -> Result<(), String> {
     let route = model::resolve(&state, &route_id)?;
     let work_type = work_type_state
         .lock()
@@ -147,15 +141,15 @@ pub(crate) async fn stream(
     )
     .await?;
     match outcome {
-        agent_loop::LoopOutcome::Completed(overview) => {
+        agent_loop::LoopOutcome::Completed => {
             let _ = sender.send(CompletionEvent::Complete);
-            Ok(overview)
+            Ok(())
         }
         agent_loop::LoopOutcome::HandedOff => {
             let _ = sender.send(CompletionEvent::ExplanationHandoff);
-            Ok(None)
+            Ok(())
         }
-        agent_loop::LoopOutcome::Cancelled => Ok(None),
+        agent_loop::LoopOutcome::Cancelled => Ok(()),
     }
 }
 

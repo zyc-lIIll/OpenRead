@@ -11,14 +11,13 @@ export function ChatComposer({ models, defaultPreferenceKey, modelSource, reason
   onReasoningEffortChange: (effort: ReasoningEffort) => void;
   disabled: boolean;
   generating: boolean;
-  onSend: (text: string, model: string) => Promise<boolean>;
+  onSend: (text: string, model: string) => Promise<void>;
   onStop: () => void;
 }) {
   const defaultModel = useMemo(() => models.find((model) => defaultPreferenceKey
     ? model.preferenceKey === defaultPreferenceKey : false) ?? models[0], [defaultPreferenceKey, models]);
   const [text, setText] = useState("");
   const textarea = useRef<HTMLTextAreaElement>(null);
-  const draftVersion = useRef(0);
   const [model, setModel] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -51,15 +50,10 @@ export function ChatComposer({ models, defaultPreferenceKey, modelSource, reason
   async function send() {
     const value = text.trim();
     if (!value || !model || disabled || generating || submitting) return;
-    const draft = text;
-    const submittedVersion = ++draftVersion.current;
     setText("");
     setSubmitting(true);
     try {
-      if (!(await onSend(value, model)) && draftVersion.current === submittedVersion) {
-        draftVersion.current++;
-        setText(draft);
-      }
+      await onSend(value, model);
     } finally {
       setSubmitting(false);
     }
@@ -74,7 +68,7 @@ export function ChatComposer({ models, defaultPreferenceKey, modelSource, reason
 
   return <div className="chat-composer">
     <textarea ref={textarea} aria-label="向 OpenRead 提问" placeholder="向 OpenRead 提问…" value={text}
-      onChange={(event) => { draftVersion.current++; setText(event.currentTarget.value); }} onKeyDown={keyDown} disabled={disabled} rows={2} />
+      onChange={(event) => setText(event.currentTarget.value)} onKeyDown={keyDown} disabled={disabled} rows={2} />
     <div className="chat-composer-tools">
       <label className="chat-model-control">
         <span className="visually-hidden">模型</span>

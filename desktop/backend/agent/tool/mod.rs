@@ -5,10 +5,10 @@ use std::{future::Future, pin::Pin};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
-use uuid::Uuid;
 
 use crate::source::{pdf, Workspace};
 
+pub(crate) mod annotation;
 pub(crate) mod explanation;
 mod markdown;
 pub mod overview;
@@ -163,8 +163,7 @@ fn get_overview<'a>(app: &'a AppHandle, call: &'a ToolCall, _: &'a mut usize) ->
         let workspace = app.state::<Workspace>();
         let mut overviews = Vec::with_capacity(args.source_ids.len());
         for source_id in args.source_ids {
-            let id = Uuid::parse_str(&source_id).map_err(|_| "Source ID 无效。".to_string())?;
-            overviews.push(overview::get(&workspace, id)?);
+            overviews.push(overview::get(&workspace, &source_id)?);
         }
         encode_output(json!({"sources":overviews}), Vec::new())
     })
@@ -185,10 +184,8 @@ fn read_source<'a>(
         }
         let args: Args = serde_json::from_str(&call.arguments)
             .map_err(|_| "read_source 参数无效。".to_string())?;
-        let source_id =
-            Uuid::parse_str(&args.source_id).map_err(|_| "Source ID 无效。".to_string())?;
         let workspace = app.state::<Workspace>();
-        if workspace.overview(source_id)?.is_none() {
+        if workspace.overview(&args.source_id)?.is_none() {
             return Err("Source 尚未初始化，当前不可供 Agent 读取。".into());
         }
         let (start, end) = source::pdf::page_range(
@@ -196,7 +193,7 @@ fn read_source<'a>(
         )?;
         let bridge = app.state::<pdf::ParserBridge>();
         let (value, citations) =
-            source::pdf::read_source(&bridge, &workspace, source_id, start, end, citation_index)
+            source::pdf::read_source(&bridge, &workspace, &args.source_id, start, end, citation_index)
                 .await?;
         encode_output(value, citations)
     })

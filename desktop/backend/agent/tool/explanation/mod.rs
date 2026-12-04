@@ -13,7 +13,6 @@ pub(crate) const CONTINUE_COLLECTION: &str = "continue_collection";
 pub(crate) const FINISH_EXPLANATION: &str = "finish_explanation";
 pub(crate) const ORGANIZE_PLAN: &str = "organize_plan";
 pub(crate) const UPDATE_PLAN: &str = "update_plan";
-pub(crate) const OVERVIEW_EXPLANATION: &str = "overview_explanation";
 
 pub(crate) fn select_work_type_tool() -> ToolDefinition {
     ToolDefinition {
@@ -158,20 +157,6 @@ pub(crate) fn update_plan_tool() -> Value {
                 "current_cycle":{"type":["integer","null"],"minimum":1}
             },
             "required":["completed_cycles","current_cycle"],
-            "additionalProperties":false
-        }
-    })
-}
-
-pub(crate) fn overview_explanation_tool() -> Value {
-    json!({
-        "type":"function",
-        "name":OVERVIEW_EXPLANATION,
-        "description":"仅供 OpenRead 内部更新当前 Explanation 的概览，不要在此工具之外输出用户可见内容。",
-        "parameters":{
-            "type":"object",
-            "properties":{"markdown":{"type":"string","minLength":1,"maxLength":12000}},
-            "required":["markdown"],
             "additionalProperties":false
         }
     })

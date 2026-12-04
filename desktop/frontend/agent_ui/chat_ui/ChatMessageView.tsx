@@ -5,7 +5,7 @@ import "./chat.css";
 
 type MarkGroup = { key: string; left: number; top: number; items: ChatAnnotationMark[] };
 
-function textRange(root: HTMLElement, start: number, end: number) {
+function rangeAt(root: HTMLElement, start: number, end: number) {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   let node: Node | null;
   let offset = 0;
@@ -32,6 +32,18 @@ function textRange(root: HTMLElement, start: number, end: number) {
   range.setStart(startNode, startOffset);
   range.setEnd(endNode, endOffset);
   return range;
+}
+
+function textRange(root: HTMLElement, start: number, end: number, quote: string) {
+  const exact = rangeAt(root, start, end);
+  if (exact?.toString() === quote) return exact;
+  if (!quote) return undefined;
+  const text = root.textContent ?? "";
+  let nearest = -1;
+  for (let index = text.indexOf(quote); index >= 0; index = text.indexOf(quote, index + 1)) {
+    if (nearest < 0 || Math.abs(index - start) < Math.abs(nearest - start)) nearest = index;
+  }
+  return nearest < 0 ? undefined : rangeAt(root, nearest, nearest + quote.length);
 }
 
 function selectedOffsets(root: HTMLElement, range: Range) {
@@ -73,7 +85,7 @@ export function ChatMessageView({ message, marks, selectionEnabled, onCitationCl
   const updateSelectionAction = useCallback(() => {
     const root = body.current;
     const selection = window.getSelection();
-    if (!selectionEnabled || !root || !selection || selection.isCollapsed || !selection.rangeCount) {
+    if (!selectionEnabled || message.pending || !root || !selection || selection.isCollapsed || !selection.rangeCount) {
       setSelectionAction(undefined);
       return;
     }
@@ -88,12 +100,12 @@ export function ChatMessageView({ message, marks, selectionEnabled, onCitationCl
     const rect = range.getBoundingClientRect();
     const rootRect = root.closest<HTMLElement>(".chat-message")?.getBoundingClientRect() ?? root.getBoundingClientRect();
     setSelectionAction({
-      selection: { messageId: message.id, role: message.role, ...offsets, excerpt,
+      selection: { messageId: message.id, serverMessageId: message.serverId ?? message.id, role: message.role, ...offsets, excerpt,
         bounds: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom } },
       left: Math.max(4, Math.min(rootRect.width - 170, rect.left - rootRect.left)),
       top: Math.max(0, rect.top - rootRect.top - 34),
     });
-  }, [message.id, message.role, selectionEnabled]);
+  }, [message.id, message.pending, message.role, message.serverId, selectionEnabled]);
 
   useEffect(() => {
     const keyDown = (event: globalThis.KeyboardEvent) => {
@@ -117,8 +129,8 @@ export function ChatMessageView({ message, marks, selectionEnabled, onCitationCl
       const listRect = article.closest<HTMLElement>(".chat-message-list")?.getBoundingClientRect() ?? articleRect;
       const positions: { mark: ChatAnnotationMark; top: number }[] = [];
       for (const mark of marks) {
-        const range = textRange(root, mark.start, mark.end);
-        const rect = range?.getBoundingClientRect();
+        const range = textRange(root, mark.start, mark.end, mark.quote);
+        const rect = (range ?? root).getBoundingClientRect();
         if (rect?.width && rect.height) positions.push({
           mark,
           top: Math.max(0, Math.min(articleRect.height - 20, rect.top - articleRect.top + rect.height / 2 - 10)),

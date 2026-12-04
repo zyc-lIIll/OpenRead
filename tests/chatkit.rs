@@ -3,13 +3,12 @@ use chrono::{Duration, Utc};
 use serde_json::{json, Value};
 
 use super::{
-    allowed_origin, assistant_item, assistant_status_effect, authorized,
-    commit_explanation_overview, content_part_added_event, content_part_delta_event,
-    content_part_done_event, has_prior_user_message, model_history, output_text_part,
-    partial_assistant_item, pending_action_valid, preflight_response, thread_list, thread_title,
-    user_message, user_text, ActionResult, PendingAction, ThreadRecord,
+    allowed_origin, assistant_item, assistant_status_effect, authorized, content_part_added_event,
+    content_part_delta_event, content_part_done_event, has_prior_user_message, model_history,
+    output_text_part, partial_assistant_item, pending_action_valid, preflight_response,
+    thread_list, thread_title, user_message, user_text, ActionResult, PendingAction, ThreadRecord,
 };
-use crate::agent::explanation::{ExplanationOverview, WorkType, WorkTypeState};
+use crate::agent::explanation::{WorkType, WorkTypeState};
 use crate::agent::{AssistantStatus, ThreadAgent};
 use std::{
     collections::HashMap,
@@ -321,7 +320,6 @@ fn test_thread(id: &str, created_at: &str, title: &str) -> ThreadRecord {
         action_replay: None,
         agent: ThreadAgent::Explanation,
         work_type: Arc::new(Mutex::new(WorkTypeState::for_message(format!("user-{id}")))),
-        explanation_overview: Arc::new(Mutex::new(ExplanationOverview::default())),
         request_lock: Arc::new(tokio::sync::Mutex::new(())),
     }
 }
@@ -343,7 +341,6 @@ fn work_type_state_is_shared_within_a_thread_and_isolated_between_threads() {
         action_replay: None,
         agent: ThreadAgent::Explanation,
         work_type: shared_work_type,
-        explanation_overview: Arc::new(Mutex::new(ExplanationOverview::default())),
         request_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
@@ -382,76 +379,27 @@ async fn same_thread_requests_wait_for_the_active_reply() {
 }
 
 #[test]
-fn summary_is_committed_only_for_a_saved_matching_assistant_reply() {
-    let state = Arc::new(Mutex::new(ExplanationOverview {
-        markdown: Some("prior summary".into()),
-        through_reply_id: Some("prior-reply".into()),
-    }));
-    let candidate = || ExplanationOverview {
-        markdown: Some("new summary".into()),
-        through_reply_id: Some("new-reply".into()),
-    };
-
-    commit_explanation_overview(&state, Some(candidate()), "new-reply", false);
-    assert_eq!(
-        state.lock().unwrap().markdown.as_deref(),
-        Some("prior summary")
-    );
-    commit_explanation_overview(&state, Some(candidate()), "other-reply", true);
-    assert_eq!(
-        state.lock().unwrap().markdown.as_deref(),
-        Some("prior summary")
-    );
-
-    commit_explanation_overview(&state, Some(candidate()), "new-reply", true);
-    assert_eq!(
-        state.lock().unwrap().markdown.as_deref(),
-        Some("new summary")
-    );
-}
-
-#[test]
-fn model_history_uses_the_thread_summary_and_keeps_the_unsummarized_tail() {
+fn model_history_keeps_the_full_visible_thread() {
     let items = vec![
         json!({"type":"user_message","id":"user-1","content":[{"text":"old question"}]}),
         json!({"type":"assistant_message","id":"reply-1","content":[{"text":"old answer"}]}),
         json!({"type":"user_message","id":"user-2","content":[{"text":"new question"}]}),
     ];
-    let overview = ExplanationOverview {
-        markdown: Some("## Prior explanation".into()),
-        through_reply_id: Some("reply-1".into()),
-    };
-
-    let history = model_history(&items, &overview);
-    assert_eq!(history.len(), 2);
-    assert!(history[0]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("## Prior explanation"));
-    assert_eq!(history[1]["role"], "user");
-    assert!(history[1]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("new question"));
-}
-
-#[test]
-fn model_history_falls_back_to_full_thread_when_summary_boundary_is_missing() {
-    let items = vec![
-        json!({"type":"user_message","id":"user-1","content":[{"text":"old question"}]}),
-        json!({"type":"assistant_message","id":"reply-1","content":[{"text":"old answer"}]}),
-    ];
-    let overview = ExplanationOverview {
-        markdown: Some("## Summary".into()),
-        through_reply_id: Some("missing-reply".into()),
-    };
-
-    let history = model_history(&items, &overview);
-    assert_eq!(history.len(), 2);
+    let history = model_history(&items);
+    assert_eq!(history.len(), 3);
     assert!(history[0]["content"][0]["text"]
         .as_str()
         .unwrap()
         .contains("old question"));
+    assert!(history[1]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("old answer"));
+    assert_eq!(history[2]["role"], "user");
+    assert!(history[2]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("new question"));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -136,6 +136,19 @@ fn write(path: &Path, config: &Config) -> Result<(), String> {
     Ok(())
 }
 
+fn lock_for_update(path: &Path) -> Result<File, String> {
+    let parent = path.parent().ok_or("无法定位服务商配置目录。")?;
+    fs::create_dir_all(parent).map_err(|_| "无法锁定服务商配置。")?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .map_err(|_| "无法锁定服务商配置。")?;
+    lock.lock().map_err(|_| "无法锁定服务商配置。")?;
+    Ok(lock)
+}
+
 fn normalize_base_url(value: &str) -> Result<String, String> {
     let value = value.trim();
     let invalid = "请输入完整的 HTTP(S) API 根地址，且不含账号、密码、查询参数或片段。";
@@ -209,6 +222,7 @@ pub fn save_provider(
     input: ProviderInput,
 ) -> Result<Vec<ProviderSummary>, String> {
     let path = store.0.lock().map_err(|_| "无法保存服务商配置。")?;
+    let _file_lock = lock_for_update(&path)?;
     let mut config = read(&path)?;
     upsert(&mut config, input)?;
     write(&path, &config)?;
@@ -221,6 +235,7 @@ pub fn delete_provider(
     id: String,
 ) -> Result<Vec<ProviderSummary>, String> {
     let path = store.0.lock().map_err(|_| "无法删除服务商配置。")?;
+    let _file_lock = lock_for_update(&path)?;
     let mut config = read(&path)?;
     config.providers.retain(|entry| entry.id != id);
     write(&path, &config)?;

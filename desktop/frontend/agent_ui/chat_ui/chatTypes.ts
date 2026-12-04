@@ -6,6 +6,7 @@ export type ChatThreadSummary = { id: string; title: string | null };
 export type ExplanationHandoff = { text: string; model: string };
 export type AnnotationLaunchContext =
   | { kind: "source"; source_id: string; page_number: number; excerpt: string }
+  | { kind: "markdown"; source_id: string; source_range: { start: number; end: number } }
   | { kind: "thread"; parent_thread_id: string; excerpt: string };
 export type ChatCitationTarget =
   | { type: "entity"; id: string; title?: string; description?: string; data?: Record<string, unknown> }
@@ -22,6 +23,7 @@ export type ChatMessage = {
 };
 export type ChatTextSelection = {
   messageId: string;
+  serverMessageId?: string;
   role: ChatMessage["role"];
   start: number;
   end: number;
@@ -58,4 +60,7 @@ export type ChatSessionProps = {
   onRetryHandoff: (handoff: ExplanationHandoff) => void;
   onThreadIdChange: (tabKey: string, threadId: string | null) => void;
   onThreadsChange: (tabKey: string, threadId: string, threads: ChatThreadSummary[]) => void;
+  onGenerationChange: (sessionId: string, generating: boolean) => void;
+  inputLocked?: boolean;
+  allowOfferResolution?: boolean;
 };

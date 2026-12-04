@@ -69,3 +69,19 @@ fn does_not_read_an_unknown_config_version() {
     fs::write(&path, br#"{"version":2,"providers":[]}"#).unwrap();
     assert!(read(&path).is_err());
 }
+
+#[test]
+fn update_lock_is_exclusive_across_store_handles() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("providers.json");
+    let first = lock_for_update(&path).unwrap();
+    let second = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))
+        .unwrap();
+
+    assert!(second.try_lock().is_err());
+    drop(first);
+    assert!(second.try_lock().is_ok());
+}

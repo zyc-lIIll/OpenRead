@@ -1,11 +1,55 @@
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+const MAX_EXCERPT_SELECTION_CHARS: usize = 4_000;
+const EXCERPT_SELECTION_HALF_CHARS: usize = MAX_EXCERPT_SELECTION_CHARS / 2;
+const EXCERPT_OMISSION: &str = "…[中间选区已省略]…";
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SourceRange {
     pub start: usize,
     pub end: usize,
+}
+
+pub(crate) fn excerpt(markdown: &str, range: SourceRange) -> Result<String, String> {
+    if range.start >= range.end
+        || range.end > markdown.len()
+        || !markdown.is_char_boundary(range.start)
+        || !markdown.is_char_boundary(range.end)
+    {
+        return Err("Markdown Source 范围无效。".into());
+    }
+    let start = markdown[..range.start]
+        .char_indices()
+        .rev()
+        .nth(149)
+        .map_or(0, |(offset, _)| offset);
+    let end = markdown[range.end..]
+        .char_indices()
+        .nth(150)
+        .map_or(markdown.len(), |(offset, _)| range.end + offset);
+    let selected = &markdown[range.start..range.end];
+    if selected.chars().nth(MAX_EXCERPT_SELECTION_CHARS).is_none() {
+        return Ok(markdown[start..end].to_owned());
+    }
+    let first_end = selected
+        .char_indices()
+        .nth(EXCERPT_SELECTION_HALF_CHARS)
+        .map_or(selected.len(), |(offset, _)| offset);
+    let last_start = selected
+        .char_indices()
+        .rev()
+        .nth(EXCERPT_SELECTION_HALF_CHARS - 1)
+        .map_or(0, |(offset, _)| offset);
+    Ok(format!(
+        "{}{}{}{}{}",
+        &markdown[start..range.start],
+        &selected[..first_end],
+        EXCERPT_OMISSION,
+        &selected[last_start..],
+        &markdown[range.end..end]
+    ))
 }
 
 #[derive(Clone, Debug, Serialize)]

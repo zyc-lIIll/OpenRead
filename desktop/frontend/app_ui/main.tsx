@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Settings, type Theme } from "./settings";
-import { Reader } from "./reader";
+import { Reader, type ArchiveBootstrap } from "./reader";
 import { call, errorMessage } from "./commands";
 import { signedOut, type ChatGptAccountStatus } from "./chatgpt";
 import { listChatModels, readDefaultModels, readDefaultReasoningEffort, refreshChatGptModels, saveDefaultModels, saveDefaultReasoningEffort, type DefaultModels, type ModelCatalogs, type ModelSource, type ReasoningEffort } from "./models";
@@ -19,6 +19,8 @@ function initialTheme(): Theme {
 
 function App() {
   const [page, setPage] = useState<"welcome" | "reader" | "settings">("welcome");
+  const [startupArchive, setStartupArchive] = useState<ArchiveBootstrap>();
+  const [startupArchiveLoaded, setStartupArchiveLoaded] = useState(false);
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [badgeOpacity, setBadgeOpacity] = useState(() => {
     const saved = Number(localStorage.getItem(BADGE_OPACITY_KEY));
@@ -212,6 +214,22 @@ function App() {
     timer.current = window.setTimeout(() => setNotice(""), 3200);
   }
 
+  useEffect(() => {
+    let active = true;
+    void call<ArchiveBootstrap | null>("get_startup_acr").then((archive) => {
+      if (!active) return;
+      if (archive) {
+        setStartupArchive(archive);
+        setPage("reader");
+      }
+    }).catch((err) => {
+      if (active) notify(errorMessage(err));
+    }).finally(() => {
+      if (active) setStartupArchiveLoaded(true);
+    });
+    return () => { active = false; };
+  }, []);
+
   async function signIn(registrationId?: string, requestPlanConsent = false) {
     if (authBusy) return;
     const sequence = ++authSequence.current;
@@ -357,9 +375,9 @@ function App() {
       {authError && <p className="error welcome-error" role="alert">{authError}</p>}
       <p>可以先进入阅读台，稍后再配置 AI。</p>
     </main>}
-    {page !== "welcome" && <Reader hidden={page !== "reader"} openSettings={openSettings}
+    {page !== "welcome" && startupArchiveLoaded && <Reader hidden={page !== "reader"} openSettings={openSettings}
       modelSource={modelSource} defaultModels={defaultModels} defaultReasoningEffort={defaultReasoningEffort}
-      modelCatalog={modelCatalogs[modelSource]} reloadModelCatalog={retryModelCatalog} theme={theme} />}
+      modelCatalog={modelCatalogs[modelSource]} reloadModelCatalog={retryModelCatalog} theme={theme} archive={startupArchive} />}
     {page === "settings" && <Settings back={() => setPage("reader")} theme={theme} setTheme={setTheme}
       badgeOpacity={badgeOpacity} setBadgeOpacity={setBadgeOpacity}
       account={account} accountStatusReady={accountStatusReady} modelSource={modelSource} changeModelSource={changeModelSource}

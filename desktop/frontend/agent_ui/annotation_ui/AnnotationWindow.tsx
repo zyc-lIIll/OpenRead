@@ -7,11 +7,13 @@ import "./annotation.css";
 
 export type AnnotationPosition = { left: number; top: number; width: number; height: number };
 
-export function AnnotationWindow({ id, number, quote, anchorLabel, position, bounds, open, connection, models, defaultPreferenceKey,
+export function AnnotationWindow({ id, sessionId, initialThread, number, quote, anchorLabel, position, bounds, open, connection, models, defaultPreferenceKey,
   modelSource, reasoningEffort, onReasoningEffortChange, theme, annotationContext, autoSend, annotationMarks,
   onPositionChange, onClose, onDelete, onHandoff, onCreateAnnotation, onOpenAnnotation,
-  onRetryHandoff, onThreadIdChange, onThreadsChange, onCitationClick, zIndex, onFocus }: {
+  onRetryHandoff, onThreadIdChange, onThreadsChange, onGenerationChange, inputLocked, allowOfferResolution, onCitationClick, zIndex, onFocus }: {
   id: string;
+  sessionId?: string;
+  initialThread?: string | null;
   number: number;
   quote: string;
   anchorLabel: string;
@@ -37,6 +39,9 @@ export function AnnotationWindow({ id, number, quote, anchorLabel, position, bou
   onRetryHandoff: (id: string, handoff: ExplanationHandoff) => void;
   onThreadIdChange: (id: string, tabKey: string, threadId: string | null) => void;
   onThreadsChange: (id: string, tabKey: string, threadId: string, threads: ChatThreadSummary[]) => void;
+  onGenerationChange: (sessionId: string, generating: boolean) => void;
+  inputLocked: boolean;
+  allowOfferResolution: boolean;
   onCitationClick: (target: ChatCitationTarget) => void;
   zIndex: number;
   onFocus: (id: string) => void;
@@ -103,7 +108,7 @@ export function AnnotationWindow({ id, number, quote, anchorLabel, position, bou
       <div className="annotation-window-title"><strong>批注讨论</strong><small>Annotation Agent</small></div>
       <div className="annotation-window-actions" onPointerDown={(event) => event.stopPropagation()}>
         <button type="button" className="quiet annotation-window-delete" aria-label="删除批注" title="删除批注"
-          onClick={handleDelete}>
+          onClick={handleDelete} disabled={inputLocked}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
             <path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7" />
           </svg>
@@ -119,11 +124,12 @@ export function AnnotationWindow({ id, number, quote, anchorLabel, position, bou
     <div className="annotation-chat-region">
       <ChatSession connection={connection} models={models} defaultPreferenceKey={defaultPreferenceKey}
         modelSource={modelSource} reasoningEffort={reasoningEffort} onReasoningEffortChange={onReasoningEffortChange}
-        theme={theme} tabKey={id} annotationMarks={annotationMarks}
-        initialThread={null} autoSend={autoSend} annotationContext={annotationContext} onCitationClick={onCitationClick}
+        theme={theme} tabKey={sessionId ?? id} annotationMarks={annotationMarks}
+        initialThread={initialThread ?? null} autoSend={autoSend} annotationContext={annotationContext} onCitationClick={onCitationClick}
         onCreateAnnotation={onCreateAnnotation} onOpenAnnotation={onOpenAnnotation}
         onHandoff={handleHandoff} onRetryHandoff={handleRetryHandoff}
-        onThreadIdChange={handleThreadIdChange} onThreadsChange={handleThreadsChange} />
+        onThreadIdChange={handleThreadIdChange} onThreadsChange={handleThreadsChange}
+        onGenerationChange={onGenerationChange} inputLocked={inputLocked} allowOfferResolution={allowOfferResolution} />
     </div>
     {(["n", "s", "e", "w", "nw", "ne", "sw", "se"] as const).map((side) => <div key={side}
       className={`annotation-resize annotation-resize-${side}`} role="separator" tabIndex={0}

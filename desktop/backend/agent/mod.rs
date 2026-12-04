@@ -31,7 +31,8 @@ pub struct AgentState {
     routes: Arc<Mutex<RouteRegistry>>,
     catalog_refresh_lock: Arc<tokio::sync::Mutex<()>>,
     initializations:
-        Arc<Mutex<HashMap<uuid::Uuid, (uuid::Uuid, tokio::sync::watch::Sender<bool>)>>>,
+        Arc<Mutex<HashMap<String, (uuid::Uuid, tokio::sync::watch::Sender<bool>)>>>,
+    threads: chatkit::ThreadStore,
     client: Client,
     chatgpt_client: Client,
 }
@@ -279,12 +280,14 @@ pub fn initialize(app: AppHandle) -> Result<AgentState, String> {
             chatgpt_catalog(&registration_id, models),
         );
     }
+    let threads = chatkit::ThreadStore::default();
     let state = AgentState {
         address,
         token,
         routes: Arc::new(Mutex::new(routes)),
         catalog_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
         initializations: Arc::default(),
+        threads: threads.clone(),
         client: Client::builder()
             .timeout(Duration::from_secs(120))
             .build()
@@ -298,8 +301,16 @@ pub fn initialize(app: AppHandle) -> Result<AgentState, String> {
             .build()
             .map_err(|_| "无法配置 ChatGPT 网络客户端。".to_string())?,
     };
-    chatkit::start(listener, app, state.clone());
+    chatkit::start(listener, app, state.clone(), threads);
     Ok(state)
+}
+
+pub(crate) fn restore_acr_threads(
+    app: &AppHandle,
+    state: &AgentState,
+    archive: &crate::acr::ArchiveBootstrap,
+) -> Result<(), String> {
+    chatkit::restore_archive_threads(app, state, archive)
 }
 
 #[tauri::command]
@@ -616,7 +627,7 @@ pub(crate) async fn stream_completion(
     is_follow_up: bool,
     reply_id: String,
     sender: tokio::sync::mpsc::UnboundedSender<CompletionEvent>,
-) -> Option<explanation::ExplanationOverview> {
+) {
     if let ThreadAgent::Annotation(context) = thread_agent {
         if let Err(error) = annotation::stream(
             app,
@@ -632,7 +643,7 @@ pub(crate) async fn stream_completion(
         {
             let _ = sender.send(CompletionEvent::Error(error));
         }
-        return None;
+        return;
     }
     match explanation::stream(
         app,
@@ -648,10 +659,9 @@ pub(crate) async fn stream_completion(
     )
     .await
     {
-        Ok(overview) => overview,
+        Ok(()) => (),
         Err(error) => {
             let _ = sender.send(CompletionEvent::Error(error));
-            None
         }
     }
 }

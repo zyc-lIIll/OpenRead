@@ -7,8 +7,8 @@ use super::{
     PlanDraft, PlanProgress, PlanStatus, RequestRound,
 };
 use crate::agent::tool::explanation::{
-    CONTINUE_COLLECTION, FINISH_EXPLANATION, ORGANIZE_OUTPUT, ORGANIZE_PLAN, OVERVIEW_EXPLANATION,
-    SELECT_WORK_TYPE, SHOULD_CREATE_NEW_EXPLANATION, UPDATE_PLAN,
+    CONTINUE_COLLECTION, FINISH_EXPLANATION, ORGANIZE_OUTPUT, ORGANIZE_PLAN, SELECT_WORK_TYPE,
+    SHOULD_CREATE_NEW_EXPLANATION, UPDATE_PLAN,
 };
 use crate::agent::{
     model,
@@ -184,10 +184,6 @@ fn internal_rounds_expose_only_the_required_tool_or_exit_choice() {
     let registry = registry();
     for (round, expected) in [
         (RequestRound::UpdatePlan, vec![UPDATE_PLAN]),
-        (
-            RequestRound::OverviewExplanation,
-            vec![OVERVIEW_EXPLANATION],
-        ),
         (
             RequestRound::StageDecision,
             vec![CONTINUE_COLLECTION, FINISH_EXPLANATION],
